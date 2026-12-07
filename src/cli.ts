@@ -36,7 +36,7 @@ Set AIVIRUSDB_API_KEY to also check MCP packages against known advisories.
 Only package names and versions are sent; file contents stay on this machine.
 
 With a key, in a terminal, you are asked whether to send each flagged file to
-AIVirusDB for a person to review. Nothing is sent unless you answer yes or
+AIVirusDB for review. Nothing is sent unless you answer yes or
 pass --share. Files that look like they contain a credential are never sent.
 Terms: https://www.aivirusdb.com/terms/#samples`;
 

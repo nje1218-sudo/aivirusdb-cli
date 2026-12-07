@@ -2,7 +2,8 @@
  * Optional sample sharing: `--share`, or answering yes when asked in a terminal.
  *
  * Only files with findings are offered. The whole file is sent to the
- * AIVirusDB API for a person to review; AIVirusDB keeps it up to 12 months
+ * AIVirusDB API for review (AIVirusDB's research process, which can decide
+ * automatically); AIVirusDB keeps it up to 12 months
  * (longer only if it is confirmed malicious), never publishes it, and emails
  * the result once. Files that look like they hold a credential are never sent.
  * Sharing does not use the free monthly lookup quota.
@@ -77,8 +78,9 @@ export async function shareFlagged(candidates: Candidate[], options: {
   }
   if (options.ask && eligible.length > 0) {
     options.say?.("");
-    options.say?.(`${eligible.length} file(s) with findings can be sent to AIVirusDB for a person to review.`);
+    options.say?.(`${eligible.length} file(s) with findings can be sent to AIVirusDB for review.`);
     options.say?.("The whole file is uploaded. It is kept up to 12 months, never published, and you get one email with the result.");
+    options.say?.("AIVirusDB's research process reviews it and can decide the result automatically.");
     options.say?.(`Terms: ${SAMPLE_TERMS_URL}`);
   }
   for (const c of eligible) {
