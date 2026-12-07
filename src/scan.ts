@@ -1,6 +1,7 @@
 /** Run every local check for a project and combine the results. */
 import { lookupPackages, type Fetch, type LookupResult } from "./api.js";
-import { discover } from "./discover.js";
+import type { ShareResult } from "./share.js";
+import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type ScanReport, type Severity } from "./engine/index.js";
 
 export interface ScanOptions {
@@ -9,6 +10,8 @@ export interface ScanOptions {
   apiKey?: string;
   apiUrl?: string;
   fetch?: Fetch;
+  /** Called for every scanned file, e.g. to offer flagged files for sharing. Contents are not kept in the result. */
+  onFile?: (file: FoundFile, report: ScanReport) => void;
 }
 
 export interface ProjectScan {
@@ -20,6 +23,8 @@ export interface ProjectScan {
   skipped: { path: string; reason: string }[];
   /** Advisory lookup result, or why it did not run. */
   advisories: { status: "checked"; result: LookupResult } | { status: "skipped"; reason: string };
+  /** Present only when files were offered for sharing (--share). */
+  samples?: ShareResult[];
 }
 
 export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
@@ -28,7 +33,9 @@ export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
   const errors: { path: string; error: string }[] = [];
   for (const file of files) {
     try {
-      reports.push(file.kind === "mcp_config" ? await scanMcpConfig(file.path, file.content) : await scanSkillFile(file.path, file.content));
+      const report = file.kind === "mcp_config" ? await scanMcpConfig(file.path, file.content) : await scanSkillFile(file.path, file.content);
+      reports.push(report);
+      options.onFile?.(file, report);
     } catch (e) {
       errors.push({ path: file.path, error: e instanceof Error ? e.message : "scan_failed" });
     }

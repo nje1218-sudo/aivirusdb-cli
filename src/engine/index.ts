@@ -12,7 +12,7 @@ import { TEXT_RULES } from "./rules/text.js";
 import type { Finding, PackageRef, ScanReport, Severity, TargetKind, Verdict } from "./types.js";
 
 export * from "./types.js";
-export { redact } from "./redact.js";
+export { hasCredentialLiteral, redact } from "./redact.js";
 export { PERMISSION_RULES, GITHUB_SCOPES_DOC } from "./rules/permissions.js";
 export { TEXT_RULES } from "./rules/text.js";
 

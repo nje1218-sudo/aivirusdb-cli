@@ -46,6 +46,8 @@ aivirusdb scan [dir] [options]
   --fail-on <level>      critical | high | medium | low | none (default: high)
   --github-scopes <list> Comma-separated GitHub OAuth scopes the agent holds
   --api-url <url>        Override the advisory API endpoint
+  --share                Send every flagged file to AIVirusDB for review, without asking
+  --no-share             Never ask to share flagged files
 ```
 
 Exit codes: `0` nothing at or above `--fail-on`, `1` issues at or above it, `2` usage or runtime error.
@@ -90,14 +92,31 @@ export AIVIRUSDB_API_KEY=aivdb_...
 npx aivirusdb scan .
 ```
 
-**Only package names, ecosystems and versions are sent.** File contents, findings and paths stay
-on your machine. Without a key the advisory lookup is skipped and everything else still runs.
+**Only package names, ecosystems and versions are sent** for the lookup. File contents, findings
+and paths stay on your machine unless you choose to share a flagged file (below). Without a key the advisory lookup is skipped and everything else still runs.
 API keys and the free monthly quota are managed from your account at
-[aivirusdb.com](https://www.aivirusdb.com) (not yet open).
+[aivirusdb.com/account](https://www.aivirusdb.com/account/?section=api).
+
+## Sharing a flagged file (optional)
+
+When a file has findings, you can send it to AIVirusDB so a person can review it. Fingerprints
+and detection rules written from confirmed malicious files are added to AIVirusDB's research.
+
+- **Nothing is sent unless you choose to.** With `AIVIRUSDB_API_KEY` set, an interactive run asks
+  `Send <file>? [y/N]` for each flagged file. `--share` sends them without asking (use it in a
+  script only if you mean it); `--no-share` turns the question off. CI formats (`--json`,
+  `--format github`) and non-terminal runs never ask. The GitHub Action never shares.
+- **The whole file is uploaded**, with its file name (not its path). Files that look like they
+  contain a credential are never sent: remove the credential and try again.
+- AIVirusDB keeps a shared file for up to 12 months (longer only if it is confirmed malicious),
+  never publishes it, never names you, and emails you once with the result. Sharing does not use
+  your free monthly lookups. You can delete a shared file at any time with `DELETE /v1/samples`.
+- Terms: [aivirusdb.com/terms/#samples](https://www.aivirusdb.com/terms/#samples).
 
 ## Privacy and safety of the scanner itself
 
 - No network access unless `AIVIRUSDB_API_KEY` is set, and then only to the HTTPS API endpoint.
+  File contents are sent only when you share a file (see above).
 - Only well-known file names are read; symlinks, `node_modules`, `.git` and similar folders are
   skipped; files over 1 MB are skipped.
 - Excerpts in reports mask secret-looking values, so output is safe to keep in CI logs.

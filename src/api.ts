@@ -2,12 +2,13 @@
  * Optional advisory lookup through the AIVirusDB API.
  *
  * Only package names, ecosystems and versions are sent. File contents and
- * findings never leave the machine.
+ * findings never leave the machine here; sharing a whole file is a separate,
+ * explicit step (see share.ts).
  */
 import type { PackageRef } from "./engine/index.js";
 
 export const DEFAULT_API_URL = "https://www.aivirusdb.com/v1/check";
-const KEY_PATTERN = /^aivdb_[A-Za-z0-9_-]{43}$/;
+export const KEY_PATTERN = /^aivdb_[A-Za-z0-9_-]{43}$/;
 
 export interface PackageResult {
   package: { ecosystem: string; name: string; version?: string; source?: string };

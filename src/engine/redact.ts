@@ -23,6 +23,23 @@ export function redact(text: string): string {
   return out;
 }
 
+/**
+ * True when text carries what looks like a real credential: a known token
+ * format, or a key/token/password assignment whose value is a literal with
+ * letters and digits (at least 12 characters). References such as $TOKEN,
+ * ${VAR}, $(cat .env) or <placeholder> do not count, so a malicious skill that
+ * only names a variable is not mistaken for one that leaks a key.
+ */
+export function hasCredentialLiteral(text: string): boolean {
+  if (SECRET_PATTERNS.some(p => new RegExp(p.source, p.flags.replace("g", "")).test(text))) return true;
+  for (const m of text.matchAll(ASSIGNMENT)) {
+    const value = (m[2] ?? "").replace(/[),;.]+$/, "");
+    if (/^[$<{%]/.test(value) || value.includes("(")) continue;
+    if (value.length >= 12 && /[A-Za-z]/.test(value) && /[0-9]/.test(value)) return true;
+  }
+  return false;
+}
+
 /** True when a value looks like a literal credential rather than a reference such as ${VAR}. */
 export function looksLikeSecretLiteral(value: string): boolean {
   if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(value.trim())) return false;
