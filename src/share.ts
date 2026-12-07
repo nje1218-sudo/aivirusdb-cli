@@ -1,0 +1,109 @@
+/**
+ * Optional sample sharing: `--share`, or answering yes when asked in a terminal.
+ *
+ * Only files with findings are offered. The whole file is sent to the
+ * AIVirusDB API for a person to review; AIVirusDB keeps it up to 12 months
+ * (longer only if it is confirmed malicious), never publishes it, and emails
+ * the result once. Files that look like they hold a credential are never sent.
+ * Sharing does not use the free monthly lookup quota.
+ */
+import { basename } from "node:path";
+import { hasCredentialLiteral, type ScanReport } from "./engine/index.js";
+import { ApiError, DEFAULT_API_URL, KEY_PATTERN, type Fetch } from "./api.js";
+
+export const SAMPLE_TERMS_URL = "https://www.aivirusdb.com/terms/#samples";
+export const MAX_SAMPLE_BYTES = 262_144;
+
+export interface Candidate { path: string; kind: "mcp_config" | "skill_file"; content: string; report: ScanReport }
+export interface ShareResult {
+  path: string;
+  status: "submitted" | "duplicate" | "declined" | "not_sent" | "failed";
+  id?: string;
+  reason?: string;
+}
+export type Ask = (question: string) => Promise<string>;
+
+/** The samples endpoint next to the check endpoint, so --api-url moves both. */
+export function samplesUrl(apiUrl?: string): string {
+  return new URL("samples", apiUrl ?? DEFAULT_API_URL).href;
+}
+
+/** Why a file must not be sent, or null when it may be offered. */
+export function blockReason(c: Candidate): string | null {
+  if (new TextEncoder().encode(c.content).length > MAX_SAMPLE_BYTES) return "file_too_large";
+  if (hasCredentialLiteral(c.content) || c.report.findings.some(f => f.rule_id === "MCP002")) return "contains_credential";
+  return null;
+}
+
+export async function submitSample(c: Candidate, options: { apiKey: string; apiUrl?: string; fetch?: Fetch; timeoutMs?: number }): Promise<{ id: string; duplicate: boolean }> {
+  if (!KEY_PATTERN.test(options.apiKey)) throw new ApiError("api_key_format_invalid");
+  const url = samplesUrl(options.apiUrl);
+  if (!/^https:\/\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(url)) throw new ApiError("api_url_must_be_https");
+  const doFetch = options.fetch ?? ((u, init) => fetch(u, init));
+  let response: Response;
+  try {
+    response = await doFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${options.apiKey}` },
+      // consent: the user chose to send this file under the sample terms.
+      body: JSON.stringify({ kind: c.kind, file_name: basename(c.path), content: c.content, consent: true }),
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
+    });
+  } catch {
+    throw new ApiError("api_unreachable");
+  }
+  let data: { id?: unknown; duplicate?: unknown; error?: unknown } = {};
+  try { data = await response.json() as typeof data; } catch { /* handled below */ }
+  if (!response.ok) throw new ApiError(typeof data.error === "string" ? data.error : `api_http_${response.status}`);
+  if (typeof data.id !== "string") throw new ApiError("api_response_invalid");
+  return { id: data.id, duplicate: data.duplicate === true };
+}
+
+/**
+ * Offer each flagged file. With `ask`, only files the user agrees to are sent;
+ * without it (--share), every eligible flagged file is sent.
+ */
+export async function shareFlagged(candidates: Candidate[], options: {
+  apiKey: string; apiUrl?: string; fetch?: Fetch; ask?: Ask; say?: (line: string) => void;
+}): Promise<ShareResult[]> {
+  const flagged = candidates.filter(c => c.report.findings.length > 0);
+  const results: ShareResult[] = [];
+  const eligible: Candidate[] = [];
+  for (const c of flagged) {
+    const reason = blockReason(c);
+    if (reason) results.push({ path: c.path, status: "not_sent", reason });
+    else eligible.push(c);
+  }
+  if (options.ask && eligible.length > 0) {
+    options.say?.("");
+    options.say?.(`${eligible.length} file(s) with findings can be sent to AIVirusDB for a person to review.`);
+    options.say?.("The whole file is uploaded. It is kept up to 12 months, never published, and you get one email with the result.");
+    options.say?.(`Terms: ${SAMPLE_TERMS_URL}`);
+  }
+  for (const c of eligible) {
+    if (options.ask && !/^\s*y(es)?\s*$/i.test(await options.ask(`Send ${c.path}? [y/N] `))) {
+      results.push({ path: c.path, status: "declined" });
+      continue;
+    }
+    try {
+      const sent = await submitSample(c, options);
+      results.push({ path: c.path, status: sent.duplicate ? "duplicate" : "submitted", id: sent.id });
+    } catch (e) {
+      results.push({ path: c.path, status: "failed", reason: e instanceof Error ? e.message : "api_failed" });
+      // Stop on account-wide refusals instead of repeating them for every file.
+      if (e instanceof ApiError && /^(api_key_|sample_daily_limit|sample_queue_full|api_unreachable)/.test(e.code)) break;
+    }
+  }
+  return results.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function formatShare(results: ShareResult[]): string[] {
+  return results.map(r => {
+    if (r.status === "submitted") return `↑ shared ${r.path} for review (${r.id})`;
+    if (r.status === "duplicate") return `· already shared ${r.path} (${r.id})`;
+    if (r.status === "declined") return `· not shared ${r.path}`;
+    if (r.status === "not_sent" && r.reason === "contains_credential") return `! not shared ${r.path}: it looks like it contains a credential; remove it and try again`;
+    return `! not shared ${r.path}: ${r.reason}`;
+  });
+}
