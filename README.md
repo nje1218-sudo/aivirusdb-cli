@@ -99,7 +99,8 @@ API keys and the free monthly quota are managed from your account at
 
 ## Sharing a flagged file (optional)
 
-When a file has findings, you can send it to AIVirusDB so a person can review it. Fingerprints
+When a file has findings, you can send it to AIVirusDB for review. AIVirusDB's research process
+reviews each sample and can decide the result automatically, without a person checking each one. Fingerprints
 and detection rules written from confirmed malicious files are added to AIVirusDB's research.
 
 - **Nothing is sent unless you choose to.** With `AIVIRUSDB_API_KEY` set, an interactive run asks
@@ -109,7 +110,8 @@ and detection rules written from confirmed malicious files are added to AIVirusD
 - **The whole file is uploaded**, with its file name (not its path). Files that look like they
   contain a credential are never sent: remove the credential and try again.
 - AIVirusDB keeps a shared file for up to 12 months (longer only if it is confirmed malicious),
-  never publishes it, never names you, and emails you once with the result. Sharing does not use
+  never publishes it, never names you, and emails you once with the result (contact
+  security@aivirusdb.com if you think a result is wrong). Sharing does not use
   your free monthly lookups. You can delete a shared file at any time with `DELETE /v1/samples`.
 - Terms: [aivirusdb.com/terms/#samples](https://www.aivirusdb.com/terms/#samples).
 
