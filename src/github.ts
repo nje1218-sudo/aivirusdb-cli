@@ -51,7 +51,7 @@ export function annotations(scan: ProjectScan, pathPrefix = ""): string[] {
   const warning = lookupWarning(scan);
   if (warning) out.push(`::warning title=AIVirusDB advisory lookup incomplete::${escapeData(warning)}`);
   const nothing = nothingChecked(scan);
-  if (nothing) out.push(`::warning title=AIVirusDB checked no dependencies::${escapeData(nothing)}`);
+  if (nothing) out.push(`::warning title=AIVirusDB dependencies not checked::${escapeData(nothing)}`);
   for (const { path, why } of unreadLockfiles(scan)) {
     out.push(`::warning file=${escapeProperty(pathPrefix + path)},title=AIVirusDB lockfile not fully checked::${escapeData(`${why}. Packages that could not be read were not checked.`)}`);
   }

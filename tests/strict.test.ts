@@ -191,7 +191,7 @@ describe("--strict", () => {
       for (const [path, content] of Object.entries(files)) await put(path, content);
       const plain = await run(["--lockfiles", "--format", "github"]);
       expect(plain.code).toBe(0);
-      expect(plain.out).toContain("::warning title=AIVirusDB checked no dependencies::");
+      expect(plain.out).toContain("::warning title=AIVirusDB dependencies not checked::");
       expect(plain.out).toContain("! WARNING: no supported lockfile could be read");
       expect(plain.summary).toContain("## AIVirusDB scan ⚠️");
       expect((await run(["--lockfiles", "--strict"])).code).toBe(1);
@@ -203,7 +203,17 @@ describe("--strict", () => {
     const r = await run(["--lockfiles", "--strict", "--format", "github"]);
     expect(r.code).toBe(0);
     expect(r.requests).toEqual([]);
-    expect(r.out).toContain("! WARNING: no dependencies were checked: all 1 package(s)");
+    expect(r.out).toContain("! WARNING: no dependencies were checked in requirements.txt:");
+    expect(r.summary).toContain("## AIVirusDB scan ⚠️");
+  });
+
+  it("names the file whose packages were all left out, also when another file was checked", async () => {
+    await put("requirements.txt", "--find-links ./wheels\nflask==3.0.0\n");
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/a": { version: "1.0.0" } } }));
+    const r = await run(["--lockfiles", "--format", "github"]);
+    expect(r.requests.flat().map(p => p.name)).toEqual(["a"]);
+    expect(r.out).toContain("! WARNING: no dependencies were checked in requirements.txt:");
+    expect(r.out).toContain("::warning title=AIVirusDB dependencies not checked::");
     expect(r.summary).toContain("## AIVirusDB scan ⚠️");
   });
 
