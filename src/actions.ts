@@ -18,9 +18,11 @@ export interface Action {
 
 export interface Handling { recommended_action?: RecommendedAction | null; actions?: Action[] }
 
-const MAX_ACTIONS = 10, MAX_VERSIONS = 20, MAX_SOURCES = 5;
+const MAX_ACTIONS = 10, MAX_VERSIONS = 20, MAX_SOURCES = 5, MAX_TEXT = 1000, MAX_VERSION = 200, MAX_URL = 500;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-const safeUrl = (v: unknown): v is string => typeof v === "string" && /^https:\/\/[^\s()<>|`"'\\[\]]+$/.test(v);
+const safeUrl = (v: unknown): v is string => typeof v === "string" && v.length <= MAX_URL && /^https:\/\/[^\s()<>|`"'\\[\]]+$/.test(v);
+
+const shorten = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}…` : s);
 
 /** Keeps only steps that can be read. A malformed step is dropped, never the package's verdict. */
 export function readHandling(raw: { recommended_action?: unknown; actions?: unknown }): Handling {
@@ -32,15 +34,21 @@ export function readHandling(raw: { recommended_action?: unknown; actions?: unkn
     out.actions = raw.actions.filter(isObject)
       .filter(a => typeof a.code === "string" && /^[A-Z_]{1,40}$/.test(a.code) && typeof a.text === "string" && a.text.trim() !== "")
       .slice(0, MAX_ACTIONS).map(a => {
-        const versions = Array.isArray(a.versions) ? a.versions.filter((v): v is string => typeof v === "string" && v.trim() !== "") : [];
+        const versions = Array.isArray(a.versions) ? a.versions.filter((v): v is string => typeof v === "string" && v.trim() !== "" && v.length <= MAX_VERSION) : [];
         const basis = Array.isArray(a.basis) ? a.basis.filter(isObject).filter(b => typeof b.id === "string" && /^[\w.:-]{1,100}$/.test(b.id) && safeUrl(b.url)) : [];
         return {
-          code: a.code as string, text: a.text as string, ...(versions.length ? { versions } : {}),
+          code: a.code as string, text: shorten(a.text as string), ...(versions.length ? { versions } : {}),
           basis: basis.map(b => ({ id: b.id as string, url: b.url as string })),
         };
       });
   }
   return out;
+}
+
+/** The steps to show: the one the heading names comes first, the rest keep the API's order. */
+export function orderedActions(p: Handling): Action[] {
+  const main = p.recommended_action?.toUpperCase(), all = p.actions ?? [];
+  return [...all.filter(a => a.code === main), ...all.filter(a => a.code !== main)];
 }
 
 /** e.g. "What to do (upgrade):"; null when the API gave no steps. */
@@ -60,7 +68,7 @@ export const sources = (a: Action) => ({ shown: a.basis.slice(0, MAX_SOURCES), m
 export function actionLines(p: Handling): string[] {
   const heading = actionsHeading(p);
   if (!heading) return [];
-  return [heading, ...p.actions!.flatMap((a, i) => {
+  return [heading, ...orderedActions(p).flatMap((a, i) => {
     const { shown, more } = sources(a), versions = versionList(a);
     return [`${i + 1}. ${a.text}`, ...(versions ? [`   ${versions}`] : []),
       ...(shown.length ? [`   Source: ${shown.map(b => b.url).join(" ")}${more ? ` and ${more} more` : ""}`] : [])];

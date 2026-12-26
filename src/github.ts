@@ -2,7 +2,7 @@
  * GitHub Actions output: workflow-command annotations (shown inline on the PR
  * diff) and a Markdown job summary.
  */
-import { actionLines, actionsHeading, sources, versionList } from "./actions.js";
+import { actionLines, actionsHeading, orderedActions, sources, versionList } from "./actions.js";
 import { isLockfile } from "./discover.js";
 import { lockfileLine, lookupWarning } from "./format.js";
 import { nothingChecked, type ProjectScan } from "./scan.js";
@@ -93,7 +93,7 @@ function stepsMarkdown(scan: ProjectScan): string[] {
   for (const p of packages.slice(0, MAX_STEP_PACKAGES)) {
     const name = `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`;
     lines.push(`**${code(name)}** · ${p.verdict.replace(/_/g, " ")} · ${actionsHeading(p)}`, "");
-    p.actions!.forEach((a, i) => {
+    orderedActions(p).forEach((a, i) => {
       const versions = versionList(a), { shown, more } = sources(a);
       const links = shown.map(b => `[${b.id.replace(/_/g, "\\_")}](${b.url})`).join(", ");
       lines.push(`${i + 1}. ${code(a.text)}${versions ? `<br>${code(versions)}` : ""}${links ? `<br>Source: ${links}${more ? ` and ${more} more` : ""}` : ""}`);

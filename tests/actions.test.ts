@@ -102,7 +102,27 @@ describe("steps in other formats", () => {
   });
 });
 
+describe("order of steps", () => {
+  it("puts the step the heading names first, and leaves JSON as the API sent it", async () => {
+    const handling = { recommended_action: "upgrade", actions: [{ code: "DO_NOT_INSTALL_OR_UPGRADE", text: "Do not install the listed versions.", basis: [] }, UPGRADE.actions[0]] };
+    const text = await run([], "affected", handling);
+    const gh = await run(["--format", "github"], "affected", handling);
+    for (const out of [text.out, gh.out]) expect(out).toContain("1. Upgrade langflow");
+    expect(gh.summary).toContain("1. `Upgrade langflow");
+    expect(gh.summary).toContain("2. `Do not install");
+    expect(JSON.parse((await run(["--json"], "affected", handling)).out).advisories.result.packages[0].actions[0].code).toBe("DO_NOT_INSTALL_OR_UPGRADE");
+  });
+});
+
 describe("steps that cannot be trusted", () => {
+  it("shortens very long text and drops very long versions and addresses", async () => {
+    const actions = [{ code: "VERIFY", text: "x".repeat(50_000), versions: ["9".repeat(5000), "1.0.0"], basis: [{ id: "r1", url: `https://a.test/${"y".repeat(5000)}` }] }];
+    const { out } = await run([], "affected", { recommended_action: "verify", actions });
+    expect(out.length).toBeLessThan(2500);
+    expect(out).toContain("x…");
+    expect(out).toContain("Versions: 1.0.0");
+  });
+
   it.each([["a string", "remove it"], ["wrong items", [null, 1, { code: "REMOVE" }, { code: "x\n", text: "t" }, { code: "REMOVE", text: " " }]]])(
     "drops %s but keeps the verdict", async (_name, actions) => {
       const r = await run([], "affected", { recommended_action: "install", actions });
