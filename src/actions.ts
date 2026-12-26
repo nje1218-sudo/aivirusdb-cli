@@ -48,7 +48,8 @@ export function actionsHeading(p: Handling): string | null {
   return p.actions?.length ? `What to do${p.recommended_action ? ` (${p.recommended_action})` : ""}:` : null;
 }
 
-const capped = (items: string[], max: number) => items.slice(0, max).join(", ") + (items.length > max ? `, and ${items.length - max} more` : "");
+/** Joined with semicolons, because one entry can be a range with a comma: `>= 0.9.0, <= 1.0.2`. */
+const capped = (items: string[], max: number) => items.slice(0, max).join("; ") + (items.length > max ? `; and ${items.length - max} more` : "");
 
 export const versionList = (a: Action): string | null => (a.versions?.length ? `Versions: ${capped(a.versions, MAX_VERSIONS)}` : null);
 

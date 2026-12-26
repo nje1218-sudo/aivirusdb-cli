@@ -50,6 +50,11 @@ describe("steps in the text report", () => {
     expect(out).toContain(`Source: ${SITE}`);
   });
 
+  it("keeps a range with a comma apart from the other versions", async () => {
+    const { out } = await run([], "affected", { recommended_action: "remove", actions: [{ ...REMOVE.actions[0], versions: ["1.0.1", ">= 0.9.0, <= 1.0.2"] }] });
+    expect(out).toContain("Versions: 1.0.1; >= 0.9.0, <= 1.0.2");
+  });
+
   it("notes a package whose other versions are reported, without counting it as an issue", async () => {
     const r = await run([], "not_known_affected", { recommended_action: "verify", actions: [
       { code: "DO_NOT_INSTALL_OR_UPGRADE", text: "Do not install the listed versions.", versions: ["2.0.0"], basis: [{ id: "MAL-0000-1", url: OSV }] }] });
