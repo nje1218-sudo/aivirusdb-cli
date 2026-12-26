@@ -1,6 +1,6 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
-import { lookupProblem, type ProjectScan } from "./scan.js";
+import { includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
 
@@ -26,7 +26,7 @@ export function lockfileLine(scan: ProjectScan): string | null {
   if (!l) return null;
   return `${l.files.length} lockfile(s) read · ${scan.lookup.packages} distinct package(s) to look up`
     + (l.left_out ? ` · ${l.left_out} left out and not sent (not from the public npm registry or PyPI)` : "")
-    + (l.includes_not_read ? ` · ${l.includes_not_read} file(s) included with -r not checked (name is not requirements*.txt)` : "");
+    + (l.includes_not_read ? ` · ${includesNotRead(l.includes_not_read)}` : "");
 }
 
 export function formatText(scan: ProjectScan): string {
@@ -74,6 +74,8 @@ export function formatText(scan: ProjectScan): string {
   for (const s of scan.skipped) lines.push(`· skipped ${s.path}: ${s.reason}`);
   const warning = lookupWarning(scan);
   if (warning) lines.push(`! WARNING: ${warning}`);
+  const nothing = nothingChecked(scan);
+  if (nothing) lines.push(`! WARNING: ${nothing}`);
   lines.push(total === 0
     ? "No known issues found. This means no rule or advisory matched; it is not a guarantee of safety."
     : `${total} issue(s) found.`);

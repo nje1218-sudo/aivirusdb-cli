@@ -13,7 +13,7 @@ export interface LockfileSummary {
   files: { path: string; packages: number; left_out: number }[];
   /** Distinct packages not sent because they do not come from the public registry. Names are not reported. */
   left_out: number;
-  /** Files that a requirements file includes with -r but whose name is not requirements*.txt. */
+  /** Files that a requirements file includes but that were not checked: another name than requirements*.txt, outside the project, or unreadable. */
   includes_not_read: number;
 }
 
@@ -52,24 +52,33 @@ async function peek(root: string, path: string): Promise<Requirements | undefine
   } catch { return undefined; }
 }
 
-/** An index set anywhere in a chain of includes applies to every file in that chain. Returns the files it touches. */
+const MAX_CHAIN = 500;
+
+/**
+ * An index set anywhere in a chain of includes applies to every file in that chain. A file in the chain that
+ * cannot be read might set one, so it counts the same. Returns the files it touches, and those not checked.
+ */
 async function otherIndexFiles(root: string, found: Map<string, Requirements>): Promise<{ tainted: Set<string>; unread: Set<string> }> {
   const known = new Map<string, Requirements | undefined>(found), tainted = new Set<string>(), unread = new Set<string>();
   for (const start of found.keys()) {
     const chain = new Set([start]);
     let other = false;
     for (const path of chain) { // grows while it is walked
-      if (!known.has(path) && known.size < 500) known.set(path, await peek(root, path));
+      if (!known.has(path)) known.set(path, await peek(root, path));
       const file = known.get(path);
-      other ||= file?.otherIndex ?? false;
+      if (!file) unread.add(path);
+      other ||= !file || file.otherIndex;
       for (const include of file?.includes ?? []) {
         const target = posix.normalize(posix.join(posix.dirname(path), include.path.replaceAll("\\", "/")));
-        if (/^[a-z][a-z0-9+.-]*:/i.test(include.path) || target.startsWith("../") || target.startsWith("/")) {
-          if (!include.constraint) unread.add(include.path);
+        if (/^[a-z][a-z0-9+.-]*:/i.test(include.path) || /^[/\\]/.test(include.path) || target === ".." || target.startsWith("../")) {
+          unread.add(include.path);
+          other = true;
           continue;
         }
         if (!include.constraint && !found.has(target)) unread.add(target);
         chain.add(target);
+        // Too many to follow: any of them might set an index for any requirements file here.
+        if (chain.size > MAX_CHAIN) return { tainted: new Set(found.keys()), unread };
       }
     }
     if (other) for (const path of chain) tainted.add(path);

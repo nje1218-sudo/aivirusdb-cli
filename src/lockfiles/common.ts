@@ -88,11 +88,13 @@ function tarballIdentity(url: string): { name: string; version: string } | undef
 /**
  * Add an npm package that resolves to a public tarball. When the URL names a
  * different package or version than the entry claims, both are checked: the
- * URL is what gets installed.
+ * URL is what gets installed. A URL that does not show which package it is
+ * counts as a problem.
  */
 export function addNpm(out: Collected, pkg: Omit<LockPackage, "ecosystem">, resolved?: string): void {
   out.add({ ecosystem: "npm", ...pkg });
   const real = resolved ? tarballIdentity(resolved) : undefined;
+  if (resolved && !real) out.problem(pkg.line);
   if (real && (real.name !== pkg.name || real.version !== pkg.version)) out.add({ ecosystem: "npm", ...pkg, ...real });
 }
 

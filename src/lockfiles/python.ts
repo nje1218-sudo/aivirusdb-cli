@@ -4,7 +4,7 @@ import { parseToml, type TomlTable } from "./toml.js";
 
 export interface Requirements {
   collected: Collected;
-  /** The file names an index or link source other than PyPI, so no package in it can be tied to PyPI. */
+  /** The file names an index or link source other than PyPI, or might, so no package in it can be tied to PyPI. */
   otherIndex: boolean;
   /** `-r` and `-c` targets as written. */
   includes: { path: string; constraint: boolean }[];
@@ -27,45 +27,104 @@ function withoutComment(line: string): string {
   return line;
 }
 
-const VALUE_OPTIONS: Record<string, "index" | "links" | "include" | "constraint" | "editable"> = {
-  "-i": "index", "--index-url": "index", "--pypi-url": "index", "--extra-index-url": "index",
+type OptionKind = "index" | "no_index" | "links" | "include" | "constraint" | "editable" | "value" | "flag";
+/** Options pip accepts in a requirements file. `value` and `flag` do not change where packages come from. */
+const OPTIONS: Record<string, OptionKind> = {
+  "-i": "index", "--index-url": "index", "--pypi-url": "index", "--extra-index-url": "index", "--no-index": "no_index",
   "-f": "links", "--find-links": "links", "-r": "include", "--requirement": "include",
   "-c": "constraint", "--constraint": "constraint", "-e": "editable", "--editable": "editable",
+  "--no-binary": "value", "--only-binary": "value", "--trusted-host": "value", "--use-feature": "value", "--hash": "value",
+  "-C": "value", "--config-settings": "value", "--config-setting": "value", "--global-option": "value", "--install-option": "value",
+  "--all-releases": "value", "--only-final": "value", "--uploaded-prior-to": "value",
+  "--prefer-binary": "flag", "--require-hashes": "flag", "--pre": "flag",
 };
+const LONG_OPTIONS = Object.keys(OPTIONS).filter(o => o.startsWith("--"));
+
+/** Like pip, accept a long option cut short as long as it can only mean one thing. */
+function optionKind(option: string): OptionKind | undefined {
+  if (Object.hasOwn(OPTIONS, option)) return OPTIONS[option];
+  if (!/^--[a-z]/.test(option)) return undefined;
+  const kinds = new Set(LONG_OPTIONS.filter(o => o.startsWith(option)).map(o => OPTIONS[o]));
+  return kinds.size === 1 ? [...kinds][0] : undefined;
+}
+
+/** Split like a shell. A backslash that does not escape a space, quote or backslash is kept, as in a Windows path. */
+function words(s: string): string[] | undefined {
+  const out: string[] = [];
+  let word: string | undefined, quote = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && quote !== "'" && /[\s"'\\]/.test(s[i + 1] ?? "")) word = (word ?? "") + s[++i]!;
+    else if (quote) { if (c === quote) quote = ""; else word += c; }
+    else if (c === '"' || c === "'") { quote = c; word ??= ""; }
+    else if (/\s/.test(c)) { if (word !== undefined) out.push(word); word = undefined; }
+    else word = (word ?? "") + c;
+  }
+  if (quote) return undefined;
+  if (word !== undefined) out.push(word);
+  return out;
+}
+
+/** Every option on a line with its value, or undefined when any part of it is not understood. */
+function parseOptions(s: string): { kind: OptionKind; value: string }[] | undefined {
+  const out: { kind: OptionKind; value: string }[] = [];
+  const list = words(s);
+  for (let i = 0; list && i < list.length; i++) {
+    const word = list[i]!, equals = word.indexOf("=");
+    const long = word.startsWith("--"), cut = long ? (equals < 0 ? word.length : equals) : 2;
+    const kind = optionKind(word.slice(0, cut));
+    if (!kind) return undefined;
+    const attached = cut < word.length ? word.slice(long ? cut + 1 : cut) : undefined;
+    if (kind === "flag" || kind === "no_index") {
+      if (attached !== undefined) return undefined;
+      out.push({ kind, value: "" });
+      continue;
+    }
+    const value = attached ?? list[++i];
+    if (value === undefined) return undefined;
+    out.push({ kind, value });
+  }
+  return list && out;
+}
 
 export function parseRequirements(content: string): Requirements {
   const collected = new Collected();
   const includes: Requirements["includes"] = [];
   let otherIndex = false;
-  const lines = content.split(/\r\n?|\n/);
+  const lines = content.split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/); // where Python ends a line
   for (let i = 0; i < lines.length; i++) {
     const no = i + 1;
     const parts = [lines[i]!];
     while (parts[parts.length - 1]!.endsWith("\\") && !parts[parts.length - 1]!.trimStart().startsWith("#") && i + 1 < lines.length) {
-      parts.push(parts.pop()!.slice(0, -1), lines[++i]!);
+      const next = lines[++i]!;
+      parts.push(parts.pop()!.slice(0, -1), next.trimStart().startsWith("#") ? ` ${next}` : next);
     }
     const line = withoutComment(parts.join("")).trim();
     if (line === "") continue;
 
-    if (line.startsWith("-")) {
-      const [, option = "", rest = ""] = /^(--[a-z-]+|-[a-zA-Z])(.*)$/.exec(line) ?? [];
-      const value = rest.trim().replace(/^=/, "").trim().replace(/^["']|["']$/g, "");
-      const kind = Object.hasOwn(VALUE_OPTIONS, option) ? VALUE_OPTIONS[option] : undefined;
+    // A requirement, options, or a requirement followed by options.
+    const cut = line.startsWith("-") ? 0 : line.search(/\s-/);
+    const requirement = cut < 0 ? line : line.slice(0, cut).trimEnd();
+    const options = cut < 0 ? [] : parseOptions(line.slice(cut));
+    if (!options) { // it might name another index, so nothing in this file can be tied to PyPI
+      collected.problem(no);
+      otherIndex = true;
+    }
+    for (const { kind, value } of options ?? []) {
       if (kind === "index") otherIndex ||= !isPublicPypi(value);
-      else if (kind === "links" || option === "--no-index") otherIndex = true;
+      else if (kind === "links" || kind === "no_index") otherIndex = true;
       else if (kind === "include" || kind === "constraint") includes.push({ path: value, constraint: kind === "constraint" });
       else if (kind === "editable") collected.leaveOut("pypi", value);
-      else if (!option) collected.problem(no);
-      continue; // other options (--pre, --trusted-host, ...) do not name packages
     }
+    if (requirement === "") continue;
 
-    const m = /^([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*([\s\S]*)$/.exec(line);
+    const m = /^([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*([\s\S]*)$/.exec(requirement);
     const after = m?.[2] ?? "";
-    if (after.startsWith("@") || /^[^;\s]*[/\\]/.test(line) || hasScheme(line) || /^\S+\.(?:whl|zip|tar\.gz|tgz)(?:\s|$)/i.test(line)) {
-      collected.leaveOut("pypi", line); // a URL, a VCS address or a local path
+    if (after.startsWith("@") || /^[^;\s]*[/\\]/.test(requirement) || hasScheme(requirement) || /^\S+\.(?:whl|zip|tar\.gz|tgz)(?:\s|$)/i.test(requirement)) {
+      collected.leaveOut("pypi", requirement); // a URL, a VCS address or a local path
       continue;
     }
-    const specifier = after.split(";")[0]!.split(" --")[0]!.trim();
+    const specifier = after.split(";")[0]!.trim();
     if (!m || !/^(?:\(?\s*(?:[=<>!~]).*)?$/.test(specifier)) { collected.problem(no); continue; }
     collected.add({ ecosystem: "pypi", name: m[1]!, version: exactPin(specifier), direct: true, line: no });
   }

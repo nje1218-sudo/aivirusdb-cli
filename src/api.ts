@@ -104,5 +104,9 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   data.packages = data.packages.filter(p => typeof p?.package?.name === "string" && VERDICTS.has(p.verdict)
     && Array.isArray(p.matches) && p.matches.every(m => Array.isArray(m?.advisory_ids)))
     .map(({ recommended_action, actions, ...p }) => ({ ...p, ...readHandling({ recommended_action, actions }) }));
+  for (const p of data.packages) {
+    // Still a finding, so it must show up and count.
+    if (p.verdict === "affected" && p.matches.length === 0) p.matches = [{ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null }];
+  }
   return data;
 }

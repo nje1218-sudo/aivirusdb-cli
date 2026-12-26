@@ -183,7 +183,33 @@ describe("--strict", () => {
     expect((await run(["--lockfiles"])).code).toBe(0);
     const r = await run(["--lockfiles", "--strict"]);
     expect(r.code).toBe(1);
-    expect(r.out).toContain("1 file(s) included with -r not checked");
+    expect(r.out).toContain("1 file(s) included by a requirements file not checked");
+  });
+
+  it.each([["no lockfile at all", {}], ["only a lockfile it does not support", { "bun.lock": "{}" }], ["only a broken one", { "package-lock.json": "{" }]])(
+    "fails and warns when nothing was checked: %s", async (_name, files) => {
+      for (const [path, content] of Object.entries(files)) await put(path, content);
+      const plain = await run(["--lockfiles", "--format", "github"]);
+      expect(plain.code).toBe(0);
+      expect(plain.out).toContain("::warning title=AIVirusDB checked no dependencies::");
+      expect(plain.out).toContain("! WARNING: no supported lockfile could be read");
+      expect(plain.summary).toContain("## AIVirusDB scan ⚠️");
+      expect((await run(["--lockfiles", "--strict"])).code).toBe(1);
+      expect((await run(["--strict"])).code).toBe(0);
+    });
+
+  it("warns, without failing, when every package was left out", async () => {
+    await put("requirements.txt", "--find-links ./wheels\nflask==3.0.0\n");
+    const r = await run(["--lockfiles", "--strict", "--format", "github"]);
+    expect(r.code).toBe(0);
+    expect(r.requests).toEqual([]);
+    expect(r.out).toContain("! WARNING: no dependencies were checked: all 1 package(s)");
+    expect(r.summary).toContain("## AIVirusDB scan ⚠️");
+  });
+
+  it("does not show a check mark when lockfile packages were not looked up for lack of a key", async () => {
+    await put("requirements.txt", "flask==3.0.0\n");
+    expect((await run(["--lockfiles", "--format", "github"], undefined, "")).summary).toContain("## AIVirusDB scan ⚠️");
   });
 
   it("keeps usage errors at exit code 2", async () => {
@@ -192,6 +218,26 @@ describe("--strict", () => {
 });
 
 describe("untrusted paths in output", () => {
+  it("counts an affected package without details as a finding", async () => {
+    await put("requirements.txt", "flask==3.0.0\n");
+    const reply = () => Response.json({ packages: [{ package: { ecosystem: "pypi", name: "flask", version: "3.0.0" }, verdict: "affected", risk_score: 90, matches: [] }] });
+    const r = await run(["--lockfiles", "--format", "github"], reply);
+    expect(r.code).toBe(1);
+    expect(r.out).toMatch(/^::error file=\S*requirements\.txt,line=1,/m);
+    expect(r.out).toContain("ADVISORY");
+  });
+
+  it("prints no control characters and no old-style runner command", async () => {
+    const dir = "a\x1b]0;x\x07##[error]\x9b31m";
+    await put(`${dir}/requirements.txt`, "flask==3.0.0\n:::bad\n");
+    for (const format of ["text", "github", "json"]) {
+      const r = await run(["--lockfiles", "--format", format]);
+      expect(r.out + r.summary).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+      if (format === "github") expect(r.out).not.toContain("##[");
+      if (format === "json") expect(JSON.parse(r.out).errors[0].path).toBe(`${dir}/requirements.txt`);
+    }
+  });
+
   it("cannot start a workflow command or leave a code span", async () => {
     const dir = "x\n::error::injected`|<b>";
     await put(`${dir}/requirements.txt`, "langflow==1.0.0\n???\n");

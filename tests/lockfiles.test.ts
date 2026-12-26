@@ -380,6 +380,9 @@ const FORMATS: [string, (version: string) => string, string[], number][] = [
 ];
 
 describe("lockfile formats", () => {
+  // The requirements example includes this file.
+  beforeEach(async () => { await put("base.txt", "# shared\n"); await put("app/base.txt", "# shared\n"); });
+
   it.each(FORMATS)("%s: sends the public packages, counts the rest (%#)", async (file, make, ids, leftOut) => {
     await put(file, make("1.0.0"));
     const scan = await read();
@@ -521,11 +524,61 @@ describe("registry settings", () => {
     expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 1 });
   });
 
-  it("does not open includes outside the project", async () => {
+  it("does not open includes outside the project, and sends nothing because they might set another index", async () => {
     await put("requirements.txt", "-r ../../etc/hosts\n-r https://acme.test/r.txt\n-c /etc/hosts\nflask==3.0.0\n");
     const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 3 });
+  });
+
+  const PRIVATE = "https://pypi.acme.test/simple";
+  it.each([
+    `--index-url https://pypi.org/simple --extra-index-url ${PRIVATE}`,
+    `--trusted-host pypi.acme.test --extra-index-url ${PRIVATE}`,
+    `--pre --extra-index-url="${PRIVATE}"`,
+    `--extra-index ${PRIVATE}`, `--extra-index=${PRIVATE}`, `--find ./wheels`, `-i${PRIVATE}`,
+    `--require-hashes --no-index`,
+    `flask==3.0.0 --extra-index-url ${PRIVATE}`,
+    `flask==3.0.0 \\\n  --extra-index-url ${PRIVATE}`,
+    `# note\u2028--extra-index-url ${PRIVATE}`,
+  ])("finds another index in: %s", async line => {
+    await put("requirements.txt", `${line}\nacme-internal==1.0\n`);
+    const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.errors).toEqual([]);
+  });
+
+  it.each(["--some-new-option x", "--no- x", "-Z", "--extra-index-url", "--pre=1", "--pre flask", "--index-url 'https://pypi.org/simple", "- x", "flask==1 --what"])(
+    "sends nothing from a file with an option it does not understand: %s", async line => {
+      await put("requirements.txt", `acme-internal==1.0\n${line}\n`);
+      const scan = await read();
+      expect(scan.ids).toEqual([]);
+      expect(scan.errors).toEqual([{ path: "requirements.txt", error: "1 unreadable entry (first at line 2)" }]);
+    });
+
+  it("still sends packages next to options that do not change the source", async () => {
+    await put("requirements.txt", "--index-url https://pypi.org/simple --trusted-host pypi.org --pre\n--no-binary :all: --only-binary=numpy --prefer-binary\n"
+      + "flask==3.0.0 \\\n\t--hash=sha256:00 \\\n    --hash=sha256:01\nnumpy==2.0.0 --config-settings \"a=b c\"\n");
+    const scan = await read();
+    expect(scan.ids).toEqual(["pypi:flask@3.0.0", "pypi:numpy@2.0.0"]);
+    expect(scan.errors).toEqual([]);
+  });
+
+  it.each(["-r missing.txt", "-c missing.txt", "-c ../shared/constraints.txt"])("sends nothing when an included file cannot be read: %s", async line => {
+    await put("requirements.txt", `${line}\nacme-internal==1.0\n`);
+    await put("other/requirements.txt", "flask==3.0.0\n");
+    const scan = await read();
     expect(scan.ids).toEqual(["pypi:flask@3.0.0"]);
-    expect(scan.summary.includes_not_read).toBe(2);
+    expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 1 });
+  });
+
+  it("stops following includes after a limit and sends nothing from any requirements file", async () => {
+    await put("hub.txt", Array.from({ length: 200_000 }, (_, i) => `-r x${i}.txt`).join("\n"));
+    for (let i = 0; i < 20; i++) await put(`requirements-${i}.txt`, "-r hub.txt\nflask==3.0.0\n");
+    const started = Date.now(), scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary.includes_not_read).toBeGreaterThan(0);
+    expect(Date.now() - started).toBeLessThan(4000);
   });
 
   it("follows the index named by each Pipfile.lock package", async () => {
@@ -535,6 +588,55 @@ describe("registry settings", () => {
     expect(scan.ids).toEqual(["pypi:a@1"]);
     expect(scan.summary.left_out).toBe(2);
   });
+});
+
+describe("entries that install something else than they say", () => {
+  const pnpm = (tarball: string) => `lockfileVersion: '9.0'\n\npackages:\n\n  good@1.0.0:\n    resolution: {integrity: sha512-x, tarball: '${tarball}'}\n`;
+  const berry = (resolution: string) => `__metadata:\n  version: 8\n\n"good@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "${resolution}"\n`;
+  const npm = (resolved: string) => JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/good": { version: "1.0.0", resolved } } });
+
+  it.each([
+    ["pnpm-lock.yaml", pnpm("evil/-/evil-6.6.6.tgz")],
+    ["pnpm-lock.yaml", pnpm("/evil/-/evil-6.6.6.tgz")],
+    ["yarn.lock", berry("evil@npm:6.6.6")],
+    ["package-lock.json", npm("https://registry.npmjs.org/evil/-/evil-6.6.6.tgz")],
+  ])("%s: checks what is installed (%#)", async (file, content) => {
+    await put(file, content);
+    const scan = await read();
+    expect(scan.ids).toContain("npm:evil@6.6.6");
+    expect(scan.errors).toEqual([]);
+  });
+
+  it.each([
+    ["package-lock.json", npm("https://registry.npmjs.org/evil/-/evil-6.6.6.tgz/")],
+    ["package-lock.json", npm("https://registry.npmjs.org/evil.tgz")],
+    ["pnpm-lock.yaml", pnpm("evil.tgz")],
+    ["yarn.lock", berry("good@npm:latest")],
+    ["yarn.lock", "good@^1.0.0:\n  version \"1.0.0\"\n  resolved evil-6.6.6.tgz#00\n"],
+  ])("%s: reports an address that does not show the package (%#)", async (file, content) => {
+    await put(file, content);
+    expect((await read()).errors).toEqual([{ path: file, error: expect.stringContaining("1 unreadable entry") }]);
+  });
+
+  it.each(["//npm.acme.test/good/-/good-1.0.0.tgz", "https://npm.acme.test/good/-/good-1.0.0.tgz", "file:good.tgz", "https:good/-/good-1.0.0.tgz"])(
+    "pnpm-lock.yaml: leaves out a tarball from elsewhere: %s", async tarball => {
+      await put("pnpm-lock.yaml", pnpm(tarball));
+      const scan = await read();
+      expect(scan.ids).toEqual([]);
+      expect(scan.summary.left_out).toBe(1);
+    });
+
+  it("leaves out a relative pnpm tarball when the project uses another registry", async () => {
+    await put(".npmrc", "registry=https://npm.acme.test/\n");
+    await put("pnpm-lock.yaml", pnpm("good/-/good-1.0.0.tgz"));
+    expect((await read()).ids).toEqual([]);
+  });
+
+  it.each([{ lockfileVersion: 1, packages: {} }, { lockfileVersion: 3, packages: { "": {} } }, { lockfileVersion: 1, packages: { "node_modules/good": { version: "1.0.0" } } }])(
+    "package-lock.json: reads dependencies when packages does not list them (%#)", async lock => {
+      await put("package-lock.json", JSON.stringify({ ...lock, dependencies: { evil: { version: "6.6.6" } } }));
+      expect((await read()).ids).toContain("npm:evil@6.6.6");
+    });
 });
 
 describe("malformed lockfiles", () => {

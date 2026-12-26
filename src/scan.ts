@@ -37,7 +37,7 @@ export interface ProjectScan {
   /** Present only with --lockfiles. */
   lockfiles?: LockfileSummary;
   /** Why the check is incomplete; empty when it is complete. --strict fails on any entry. */
-  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed"; detail: string }[];
+  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed" | "no_lockfile"; detail: string }[];
   /** Present only when files were offered for sharing (--share). */
   samples?: ShareResult[];
 }
@@ -140,6 +140,19 @@ export function lookupProblem(scan: ProjectScan): string | null {
   return why.join("; ") || "api_response_incomplete";
 }
 
+export const includesNotRead = (n: number) =>
+  `${n} file(s) included by a requirements file not checked (name is not requirements*.txt, outside the project, or unreadable)`;
+const NO_LOCKFILE = "no supported lockfile could be read, so no dependencies were checked";
+
+/** Shown with --lockfiles when not one dependency could be checked; null otherwise. */
+export function nothingChecked(scan: ProjectScan): string | null {
+  const l = scan.lockfiles;
+  if (!l) return null;
+  if (l.files.length === 0) return NO_LOCKFILE;
+  return l.left_out > 0 && l.files.every(f => f.packages === 0)
+    ? `no dependencies were checked: all ${l.left_out} package(s) in the lockfiles were left out because they may not come from the public npm registry or PyPI` : null;
+}
+
 const examples = (items: string[]) => items.slice(0, 5).join(", ") + (items.length > 5 ? `, and ${items.length - 5} more` : "");
 
 function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
@@ -159,8 +172,9 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
   }
   const includes = scan.lockfiles?.includes_not_read ?? 0;
   if (includes) {
-    out.push({ reason: "not_read", detail: `${includes} file(s) included with -r not checked (name is not requirements*.txt)` });
+    out.push({ reason: "not_read", detail: includesNotRead(includes) });
   }
+  if (scan.lockfiles?.files.length === 0) out.push({ reason: "no_lockfile", detail: NO_LOCKFILE });
   if (scan.errors.length) {
     out.push({ reason: "not_parsed", detail: `${scan.errors.length} file(s) not fully parsed: ${examples(scan.errors.map(e => `${e.path} (${e.error})`))}` });
   }
