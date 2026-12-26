@@ -147,6 +147,17 @@ In `requirements*.txt`, only an exact `==` pin gives a version. Other lines are 
 version, which the API may answer with `unknown`. Files included with `-r` are not followed; they are
 checked when their own name matches.
 
+### What to do about a result
+
+When the API sends them, the report also lists steps for a package: remove it, upgrade it, restrict it, or
+verify it first. Each step names the versions and the source it rests on, where there are any. With `--json`
+they are in `recommended_action` and `actions` of each package. An API that does not send them changes
+nothing else in the output.
+
+Steps are suggestions based on the records that were compared. They do not change the exit code. An
+`Upgrade` step means the records name that version as fixed, and no steps means nothing was suggested;
+neither is a statement that a version is safe.
+
 ### What is sent
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings
