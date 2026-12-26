@@ -67,12 +67,15 @@ exits `1`, and prints the reason, when any of these is true:
 - a package result is `unknown`, for example because the version is not pinned;
 - a file or folder was not read: too large, unreadable, nested too deep, a lockfile that is a symlink,
   or over the file count limit;
-- a requirements file includes another file with `-r` whose name is not `requirements*.txt`;
+- a requirements file includes another file that was not checked: its name is not `requirements*.txt`, it
+  is outside the project, or it cannot be read;
+- `--lockfiles` was given and no supported lockfile could be read;
 - a file could not be fully parsed;
 - there were more packages than one run can look up.
 
 This applies with `--fail-on none` too. Packages left out because they do not come from the public
-registry do not fail strict mode; they are counted in the output.
+registry do not fail strict mode; they are counted in the output. When every package was left out, the
+output warns that no dependencies were checked.
 
 ## GitHub Action
 
@@ -138,7 +141,8 @@ counted in the output but not sent. That includes public mirrors. In particular:
   cannot be read, that lockfile is reported as not checked.
 - A requirements file that uses `--index-url`, `--extra-index-url`, `--find-links` or `--no-index` for
   anything but PyPI is left out whole, because pip may take any package from there. The same goes for
-  the files it includes with `-r` or `-c`.
+  the files it includes with `-r` or `-c`, for an option the scanner does not understand, and for an
+  included file it cannot read (missing, outside the project, or a URL), because either could set an index.
 - **Settings outside the project are not seen**: your user `.npmrc`, `pip.conf`, or variables such as
   `PIP_INDEX_URL`. If a private registry is set only there, private names in `requirements*.txt` or
   `pnpm-lock.yaml` look public and are sent. Put the registry setting in the project first.

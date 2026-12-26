@@ -59,12 +59,16 @@ function parseDocument(doc: YamlMap, out: Collected, npmDefault: NpmDefault): vo
     }
     const id = parseKey(spec, slashes);
     const resolution = entry.map("resolution");
-    const tarball = resolution?.str("tarball");
-    if (tarball && hasScheme(tarball)) known = isPublicNpm(tarball);
+    // pnpm resolves a relative tarball against the registry, and installs what it finds there.
+    const written = resolution?.str("tarball");
+    const relative = !!written && !hasScheme(written);
+    let tarball = written;
+    if (relative) { try { tarball = new URL(written, "https://registry.npmjs.org/").href; } catch { out.problem(line); continue; } }
+    if (tarball && (!relative || !isPublicNpm(tarball))) known = /^https?:\/\//i.test(tarball) && isPublicNpm(tarball);
     if (!id || known === false || resolution?.has("type") || resolution?.has("directory") || resolution?.has("repo")) {
       out.leaveOut("npm", id?.name ?? splitAt(spec).name, id?.version ?? spec);
     } else if (known || npmDefault(id.name)) {
-      addNpm(out, { ...id, direct: direct.has(`${id.name}@${id.version}`), line }, tarball && hasScheme(tarball) ? tarball : undefined);
+      addNpm(out, { ...id, direct: direct.has(`${id.name}@${id.version}`), line }, tarball);
     } else out.leaveOut("npm", id.name, id.version);
   }
 }

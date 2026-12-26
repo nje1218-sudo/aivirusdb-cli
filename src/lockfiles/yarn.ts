@@ -42,7 +42,11 @@ function parseClassic(content: string, npmDefault: NpmDefault): Collected {
     const url = resolved && hasScheme(resolved) ? resolved : undefined;
     // No URL (an offline mirror, for example): a range means the default registry, a path or URL does not.
     const ok = url ? isPublicNpm(url) : !rest.includes(":") && !rest.includes("/") && npmDefault(name);
-    if (ok) addNpm(out, { name, version, line }, url);
+    if (ok) {
+      addNpm(out, { name, version, line }, url);
+      // A file name in an offline mirror: the file is what gets installed.
+      if (resolved && !url && !resolved.split("#")[0]!.endsWith(`-${version}.tgz`)) out.problem(line);
+    }
     else out.leaveOut("npm", name, version);
   };
   let no = 0;
@@ -85,7 +89,8 @@ function parseBerry(content: string, npmDefault: NpmDefault): Collected {
     const resolution = entry instanceof YamlMap ? entry.str("resolution") : undefined;
     if (!version || !resolution) { out.problem(line); continue; }
     let { name, rest } = splitAt(resolution);
-    if (rest.startsWith("patch:")) { // a locally patched copy of another package
+    const patched = rest.startsWith("patch:");
+    if (patched) { // a locally patched copy of another package
       let inner = rest.slice(6).split("#")[0]!;
       try { inner = decodeURIComponent(inner); } catch { out.problem(line); continue; }
       ({ name, rest } = splitAt(inner));
@@ -94,7 +99,12 @@ function parseBerry(content: string, npmDefault: NpmDefault): Collected {
     const [reference = "", params = ""] = rest.split("::");
     const archive = new URLSearchParams(params).get("__archiveUrl");
     if (reference.startsWith("npm:") && (archive ? isPublicNpm(archive) : npmDefault(name))) {
-      addNpm(out, { name, version, direct: key.split(", ").some(d => direct.has(d)), line }, archive ?? undefined);
+      const pkg = { name, version, direct: key.split(", ").some(d => direct.has(d)), line };
+      addNpm(out, pkg, archive ?? undefined);
+      // The resolution is what gets installed, so when it names another version, both are checked.
+      const locked = reference.slice(4);
+      if (/^\d/.test(locked)) { if (locked !== version) addNpm(out, { ...pkg, version: locked }); }
+      else if (!patched) out.problem(line);
     } else out.leaveOut("npm", name, version);
   }
   return out;

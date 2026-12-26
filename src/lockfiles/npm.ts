@@ -13,15 +13,22 @@ function isPublic(resolved: string | undefined, name: string, parent: boolean | 
 export function parsePackageLock(content: string, npmDefault: NpmDefault): Collected {
   const data = parseJson(content);
   const lines = jsonKeyLines(content);
-  if (isObject(data.packages)) return parseV2(data.packages, lines, npmDefault);
+  const out = new Collected();
+  if (isObject(data.packages)) {
+    parseV2(data.packages, lines, npmDefault, out);
+    // Version 1 files, and files whose list is empty, are read from `dependencies`.
+    const empty = Object.keys(data.packages).every(path => path === "");
+    if (isObject(data.dependencies) && (empty || data.lockfileVersion === 1)) parseV1(data.dependencies, lines, npmDefault, out);
+    return out;
+  }
   if (![undefined, 1, 2, 3].includes(data.lockfileVersion as number)) throw new LockfileError("lockfile_version_unsupported");
   if (data.dependencies !== undefined && !isObject(data.dependencies)) throw new LockfileError("lockfile_shape_invalid");
   if (data.lockfileVersion !== 1 && data.dependencies === undefined) throw new LockfileError("lockfile_shape_invalid");
-  return parseV1((data.dependencies ?? {}) as Json, lines, npmDefault);
+  parseV1((data.dependencies ?? {}) as Json, lines, npmDefault, out);
+  return out;
 }
 
-function parseV2(packages: Json, lines: Map<string, number>, npmDefault: NpmDefault): Collected {
-  const out = new Collected();
+function parseV2(packages: Json, lines: Map<string, number>, npmDefault: NpmDefault, out: Collected): void {
   const direct = new Set<string>();
   for (const [path, entry] of Object.entries(packages)) {
     if (!isObject(entry) || path.includes(FOLDER)) continue; // only the project and its workspaces
@@ -51,11 +58,9 @@ function parseV2(packages: Json, lines: Map<string, number>, npmDefault: NpmDefa
     if (ok) addNpm(out, { name, version, direct: direct.has(path), line }, resolved);
     else out.leaveOut("npm", name, version);
   }
-  return out;
 }
 
-function parseV1(root: Json, lines: Map<string, number>, npmDefault: NpmDefault): Collected {
-  const out = new Collected();
+function parseV1(root: Json, lines: Map<string, number>, npmDefault: NpmDefault, out: Collected): void {
   const stack: { deps: Json; parent?: boolean }[] = [{ deps: root }];
   for (let level = stack.pop(); level; level = stack.pop()) {
     for (const [key, entry] of Object.entries(level.deps)) {
@@ -72,5 +77,4 @@ function parseV1(root: Json, lines: Map<string, number>, npmDefault: NpmDefault)
       if (isObject(entry.dependencies)) stack.push({ deps: entry.dependencies, parent: ok });
     }
   }
-  return out;
 }
