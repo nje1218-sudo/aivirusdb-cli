@@ -144,13 +144,13 @@ export const includesNotRead = (n: number) =>
   `${n} file(s) included by a requirements file not checked (name is not requirements*.txt, outside the project, or unreadable)`;
 const NO_LOCKFILE = "no supported lockfile could be read, so no dependencies were checked";
 
-/** Shown with --lockfiles when not one dependency could be checked; null otherwise. */
+/** Shown with --lockfiles when no lockfile was read, or when nothing in one or more of them could be checked; null otherwise. */
 export function nothingChecked(scan: ProjectScan): string | null {
   const l = scan.lockfiles;
   if (!l) return null;
   if (l.files.length === 0) return NO_LOCKFILE;
-  return l.left_out > 0 && l.files.every(f => f.packages === 0)
-    ? `no dependencies were checked: all ${l.left_out} package(s) in the lockfiles were left out because they may not come from the public npm registry or PyPI` : null;
+  const files = l.files.filter(f => f.packages === 0 && f.left_out > 0);
+  return files.length ? `no dependencies were checked in ${examples(files.map(f => f.path))}: every package there was left out because it may not come from the public npm registry or PyPI` : null;
 }
 
 const examples = (items: string[]) => items.slice(0, 5).join(", ") + (items.length > 5 ? `, and ${items.length - 5} more` : "");

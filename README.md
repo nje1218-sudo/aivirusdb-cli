@@ -74,8 +74,10 @@ exits `1`, and prints the reason, when any of these is true:
 - there were more packages than one run can look up.
 
 This applies with `--fail-on none` too. Packages left out because they do not come from the public
-registry do not fail strict mode; they are counted in the output. When every package was left out, the
-output warns that no dependencies were checked.
+registry do not fail strict mode; they are counted in the output. When every package in a
+file was left out, the output warns and names the file. **So a pull request that adds one line such as
+`--extra-index-url` to a requirements file stops that file from being checked, and strict mode still passes.**
+Review changes to index settings by hand.
 
 ## GitHub Action
 
