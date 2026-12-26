@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
  * aivirusdb scan [dir] [--json] [--fail-on <severity>] [--github-scopes a,b] [--share | --no-share]
+ *                [--lockfiles] [--strict]
  *
  * Exit codes: 0 = nothing at or above the threshold, 1 = issues at or above
- * the threshold, 2 = usage or runtime error.
+ * the threshold (or, with --strict, an incomplete check), 2 = usage or runtime error.
  */
 import { resolve } from "node:path";
 import { appendFile, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { formatText } from "./format.js";
-import { annotations, summaryMarkdown } from "./github.js";
+import { formatStrict, formatText } from "./format.js";
+import { annotations, strictAnnotations, summaryMarkdown } from "./github.js";
 import { exceedsThreshold, scanProject } from "./scan.js";
 import type { Fetch } from "./api.js";
 import { createInterface } from "node:readline/promises";
@@ -26,6 +27,10 @@ Options:
   --json                 Print machine-readable JSON (same as --format json)
   --format <format>      text | json | github (GitHub Actions annotations + job summary)
   --fail-on <level>      critical | high | medium | low | none (default: high)
+  --lockfiles            Also look up the packages in lockfiles and requirements*.txt
+                         (needs an API key; sends many more package names)
+  --strict               Exit 1 when the check is incomplete: lookup skipped, failed or
+                         partial, a package result is unknown, or a file was not read
   --github-scopes <list> Comma-separated GitHub OAuth scopes the agent holds
   --api-url <url>        Override the advisory API endpoint
   --share                Send every flagged file to AIVirusDB for review, without asking
@@ -33,7 +38,10 @@ Options:
   -h, --help             Show this help
 
 Set AIVIRUSDB_API_KEY to also check MCP packages against known advisories.
-Only package names and versions are sent; file contents stay on this machine.
+Only package names, ecosystems and versions are sent; file contents stay on this
+machine. With --lockfiles, packages from other registries, private indexes, git,
+URLs and local paths are counted but not sent. One request covers 100 packages and
+uses one monthly API call; a run makes at most 10 requests.
 
 With a key, in a terminal, you are asked whether to send each flagged file to
 AIVirusDB for review. Nothing is sent unless you answer yes or
@@ -53,6 +61,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
   if (args[0] === "-h" || args[0] === "--help" || args.length === 0) { io.out(USAGE); return args.length === 0 ? 2 : 0; }
   if (args.shift() !== "scan") { io.err(USAGE); return 2; }
   let dir = ".", format = "text", failOn = "high", scopes: string[] | undefined, apiUrl: string | undefined;
+  let lockfiles = false, strict = false;
   let share: "ask" | "all" | "never" = "ask";
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -63,6 +72,8 @@ export async function main(argv: string[], io: Io): Promise<number> {
       else if (arg === "--fail-on") failOn = value();
       else if (arg === "--github-scopes") scopes = value().split(",").map(s => s.trim()).filter(Boolean);
       else if (arg === "--api-url") apiUrl = value();
+      else if (arg === "--lockfiles") lockfiles = true;
+      else if (arg === "--strict") strict = true;
       else if (arg === "--share") share = "all";
       else if (arg === "--no-share") share = "never";
       else if (arg === "-h" || arg === "--help") { io.out(USAGE); return 0; }
@@ -80,26 +91,32 @@ export async function main(argv: string[], io: Io): Promise<number> {
   } catch { io.err(`not a directory: ${dir}`); return 2; }
   try {
     const candidates: Candidate[] = [];
-    const scan = await scanProject({ root, githubScopes: scopes, apiKey, apiUrl, fetch: io.fetch,
+    const scan = await scanProject({ root, githubScopes: scopes, apiKey, apiUrl, fetch: io.fetch, lockfiles,
       onFile: (file, report) => { if (report.findings.length > 0) candidates.push({ ...file, report }); } });
-    const failed = exceedsThreshold(scan, failOn as never);
+    const strictFailed = strict && scan.incomplete.length > 0;
+    const failed = exceedsThreshold(scan, failOn as never) || strictFailed;
     // Ask only in an interactive text run; --share sends without asking; CI never gets a question.
     const asking = share === "ask" && !!apiKey && !!io.ask && format === "text";
     const sharing = apiKey && candidates.length > 0 && (share === "all" || asking)
       ? () => shareFlagged(candidates, { apiKey, apiUrl, fetch: io.fetch, ask: asking ? io.ask : undefined, say: io.out })
       : undefined;
     if (sharing && format !== "text") scan.samples = await sharing();
-    if (format === "json") io.out(JSON.stringify(scan, null, 2));
-    else if (format === "github") {
+    if (format === "json") {
+      io.out(JSON.stringify(scan, null, 2));
+      if (strictFailed) for (const line of formatStrict(scan)) io.err(line);
+    } else if (format === "github") {
       // Annotations need paths relative to the repository root; dir is relative to the workspace.
       const prefix = dir === "." ? "" : `${dir.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")}/`;
       for (const line of annotations(scan, prefix)) io.out(line);
+      if (strictFailed) for (const line of strictAnnotations(scan)) io.out(line);
       io.out(formatText(scan));
+      if (strictFailed) for (const line of formatStrict(scan)) io.out(line);
       const summary = io.env.GITHUB_STEP_SUMMARY;
-      if (summary) await appendFile(summary, summaryMarkdown(scan, failed, failOn) + "\n");
+      if (summary) await appendFile(summary, summaryMarkdown(scan, failed, failOn, strict) + "\n");
       if (scan.samples) for (const line of formatShare(scan.samples)) io.out(line);
     } else {
       io.out(formatText(scan));
+      if (strictFailed) for (const line of formatStrict(scan)) io.out(line);
       if (sharing) for (const line of formatShare(await sharing())) io.out(line);
     }
     return failed ? 1 : 0;

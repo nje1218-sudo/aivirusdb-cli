@@ -19,6 +19,8 @@ export interface FoundFile {
 const MAX_FILE_BYTES = 1_000_000;
 const MAX_FILES = 500;
 const MAX_DEPTH = 12;
+export const MAX_LOCKFILE_BYTES = 20_000_000;
+const MAX_LOCKFILES = 100;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".venv", "venv", "__pycache__", "vendor", "target"]);
 
 const MCP_NAMES = new Set(["mcp.json", ".mcp.json", "claude_desktop_config.json", "mcp_config.json"]);
@@ -40,33 +42,66 @@ export function classify(relPath: string): FileKind | null {
   return null;
 }
 
-export interface DiscoverResult { files: FoundFile[]; skipped: { path: string; reason: string }[] }
+const LOCK_NAMES = new Set([
+  "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Pipfile.lock",
+]);
 
-export async function discover(root: string): Promise<DiscoverResult> {
+/** True for the lockfiles that --lockfiles reads, by file name. */
+export function isLockfile(relPath: string): boolean {
+  const name = relPath.slice(relPath.lastIndexOf("/") + 1);
+  return LOCK_NAMES.has(name) || (name.startsWith("requirements") && name.endsWith(".txt"));
+}
+
+export interface DiscoverResult {
+  files: FoundFile[];
+  /** Relative paths of lockfiles; empty unless asked for. They are read one at a time, later. */
+  lockfiles: string[];
+  skipped: { path: string; reason: string }[];
+}
+
+export async function discover(root: string, options: { lockfiles?: boolean } = {}): Promise<DiscoverResult> {
   const files: FoundFile[] = [];
+  const lockfiles: string[] = [];
   const skipped: { path: string; reason: string }[] = [];
+  // Each limit is reported once, with the first path that went over it.
+  const reached = new Set<string>();
+  const limit = (reason: string, path: string) => { if (!reached.has(reason)) { reached.add(reason); skipped.push({ path, reason }); } };
+  const done = () => reached.has("too_many_files") && (!options.lockfiles || reached.has("too_many_lockfiles"));
 
   async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > MAX_DEPTH || files.length >= MAX_FILES) return;
+    const here = relative(root, dir).split(sep).join("/") || ".";
+    if (depth > MAX_DEPTH) return limit("folder_too_deep", here);
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch {
+      skipped.push({ path: here, reason: "folder_unreadable" });
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (files.length >= MAX_FILES) return;
+      if (done()) return;
       const full = join(dir, entry.name);
       const rel = relative(root, full).split(sep).join("/");
-      if (entry.isSymbolicLink()) continue;
+      const lockfile = options.lockfiles === true && isLockfile(rel);
+      if (entry.isSymbolicLink()) {
+        if (lockfile) skipped.push({ path: rel, reason: "symlink_not_followed" });
+        continue;
+      }
       if (entry.isDirectory()) {
         if (!SKIP_DIRS.has(entry.name)) await walk(full, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
+      if (lockfile) {
+        if (lockfiles.length >= MAX_LOCKFILES) limit("too_many_lockfiles", rel);
+        else if ((await lstat(full)).size > MAX_LOCKFILE_BYTES) skipped.push({ path: rel, reason: "file_too_large" });
+        else lockfiles.push(rel);
+        continue;
+      }
       const kind = classify(rel);
       if (!kind) continue;
+      if (files.length >= MAX_FILES) { limit("too_many_files", rel); continue; }
       const info = await lstat(full);
       if (info.size > MAX_FILE_BYTES) {
         skipped.push({ path: rel, reason: "file_too_large" });
@@ -77,5 +112,5 @@ export async function discover(root: string): Promise<DiscoverResult> {
   }
 
   await walk(root, 0);
-  return { files, skipped };
+  return { files, lockfiles, skipped };
 }

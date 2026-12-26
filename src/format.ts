@@ -1,12 +1,39 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
-import type { ProjectScan } from "./scan.js";
+import { lookupProblem, type ProjectScan } from "./scan.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
+
+/** Paths and package names are untrusted: keep each report line on one line, so none can start a new one. */
+const oneLine = (line: string) => line.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
+
+/** Shown when a lookup started but did not finish; null when it finished or no key is set. */
+export function lookupWarning(scan: ProjectScan): string | null {
+  const problem = lookupProblem(scan);
+  if (!problem || problem === "no_api_key") return null;
+  return `The advisory lookup did not complete (${problem}): ${scan.lookup.not_checked} of ${scan.lookup.packages} package(s) were not checked. `
+    + "This result says nothing about those packages.";
+}
+
+/** Plain statement of why --strict fails the run. */
+export function formatStrict(scan: ProjectScan): string[] {
+  return ["Failed by --strict: the check is incomplete.", ...scan.incomplete.map(i => `  - ${i.detail}`)].map(oneLine);
+}
+
+/** e.g. "2 lockfile(s) read · 41 package(s) · 3 left out ..." */
+export function lockfileLine(scan: ProjectScan): string | null {
+  const l = scan.lockfiles;
+  if (!l) return null;
+  return `${l.files.length} lockfile(s) read · ${scan.lookup.packages} distinct package(s) to look up`
+    + (l.left_out ? ` · ${l.left_out} left out and not sent (not from the public npm registry or PyPI)` : "")
+    + (l.includes_not_read ? ` · ${l.includes_not_read} file(s) included with -r not checked (name is not requirements*.txt)` : "");
+}
 
 export function formatText(scan: ProjectScan): string {
   const lines: string[] = [];
   const files = scan.reports.filter(r => r.target_kind !== "permission_set");
   lines.push(`AIVirusDB scan · rules ${scan.rules_version} · ${files.length} file(s) checked`);
+  const locks = lockfileLine(scan);
+  if (locks) lines.push(locks);
   let total = 0;
   for (const report of scan.reports) {
     for (const f of report.findings) {
@@ -24,6 +51,7 @@ export function formatText(scan: ProjectScan): string {
         total++;
         for (const m of p.matches) {
           lines.push(`✖ ADVISORY ${(m.advisory_ids[0] ?? m.id).padEnd(20)} ${name}`);
+          for (const l of p.locations ?? []) lines.push(`    in ${l.path}${l.line ? `:${l.line}` : ""}`);
           if (m.title) lines.push(`    ${m.title}`);
           if (m.evidence_url) lines.push(`    ${m.evidence_url}`);
         }
@@ -34,14 +62,14 @@ export function formatText(scan: ProjectScan): string {
     const usage = scan.advisories.result.usage;
     if (usage) lines.push(`Advisory lookups this month: ${usage.calls}/${usage.quota}`);
   } else if (scan.advisories.reason === "no_api_key") {
-    lines.push("Advisory lookup skipped: set AIVIRUSDB_API_KEY to check MCP packages against known advisories.");
-  } else if (scan.advisories.reason !== "no_packages") {
-    lines.push(`Advisory lookup skipped: ${scan.advisories.reason}`);
+    lines.push(`Advisory lookup skipped: set AIVIRUSDB_API_KEY to check ${scan.lockfiles ? "" : "MCP "}packages against known advisories.`);
   }
   for (const e of scan.errors) lines.push(`! could not scan ${e.path}: ${e.error}`);
   for (const s of scan.skipped) lines.push(`· skipped ${s.path}: ${s.reason}`);
+  const warning = lookupWarning(scan);
+  if (warning) lines.push(`! WARNING: ${warning}`);
   lines.push(total === 0
     ? "No known issues found. This means no rule or advisory matched; it is not a guarantee of safety."
     : `${total} issue(s) found.`);
-  return lines.join("\n");
+  return lines.map(oneLine).join("\n");
 }
