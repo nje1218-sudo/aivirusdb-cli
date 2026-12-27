@@ -7,7 +7,7 @@ export interface Requirements {
   /** The file names an index or link source other than PyPI, or might, so no package in it can be tied to PyPI. */
   otherIndex: boolean;
   /** `-r` and `-c` targets as written. */
-  includes: { path: string; constraint: boolean }[];
+  includes: string[];
 }
 
 /** The exact version in a specifier such as `==1.2.3` or `(>=1,==1.2.3)`. */
@@ -47,8 +47,8 @@ function trimBackslashes(s: string): string {
 
 /** Name and version of a file on PyPI's own file host, which a requirement can name by URL. */
 function pypiFile(requirement: string): { name: string; version: string } | undefined {
-  const text = requirement.split(/\s;/)[0]!.trim(), url = text.slice(Math.max(0, text.lastIndexOf("https://")));
-  if (/\s/.test(url) || !isPublicPypi(url)) return undefined;
+  const text = requirement.split(/\s;/)[0]!, url = (/^[^:/]*@/.test(text) ? text.slice(text.indexOf("@") + 1) : text).trim();
+  if (!isPublicPypi(url)) return undefined;
   try {
     const file = decodeURIComponent(new URL(url).pathname).split("/").pop()!;
     const m = /^([^-]+)-([^-]+)(?:-[^-]+)?-[^-]+-[^-]+-[^-]+\.whl$/.exec(file) ?? /^(.+)-([^-]+)\.(?:tar\.gz|tar\.bz2|zip|tgz)$/.exec(file);
@@ -134,7 +134,7 @@ export function parseRequirements(content: string): Requirements {
     for (const { kind, value } of options ?? []) {
       if (kind === "index") otherIndex ||= !isPublicPypi(value);
       else if (kind === "links" || kind === "no_index") otherIndex = true;
-      else if (kind === "include" || kind === "constraint") includes.push({ path: value, constraint: kind === "constraint" });
+      else if (kind === "include" || kind === "constraint") includes.push(value);
       else if (kind === "editable") collected.leaveOut("pypi", value, "", !hasScheme(value));
     }
     if (requirement === "") continue;
@@ -154,6 +154,14 @@ export function parseRequirements(content: string): Requirements {
   return { collected, otherIndex, includes };
 }
 
+/** Add a package that is installed from one address: when the file there has another name or version, both are checked. */
+function addFile(out: Collected, pkg: { name: string; version?: string; direct?: boolean; line?: number }, url: string): void {
+  if (!isPublicPypi(url)) { out.leaveOut("pypi", pkg.name, pkg.version); return; }
+  out.add({ ecosystem: "pypi", ...pkg });
+  const file = pypiFile(url);
+  if (file) out.add({ ecosystem: "pypi", ...pkg, ...file }); else out.problem(pkg.line);
+}
+
 export function parsePoetryLock(content: string): Collected {
   const out = new Collected();
   const root = parseToml(content);
@@ -163,8 +171,9 @@ export function parsePoetryLock(content: string): Collected {
     if (!name || !version) { out.problem(pkg.line); continue; }
     // Poetry writes a source only for packages that do not come from PyPI.
     const source = pkg.table("source"), type = source?.str("type"), url = source?.str("url") ?? "";
-    if (!pkg.has("source") || ((type === "legacy" || type === "url" || type === undefined) && isPublicPypi(url))) out.add({ ecosystem: "pypi", name, version, line: pkg.line });
-    else out.leaveOut("pypi", name, version);
+    if (type === "url") addFile(out, { name, version, line: pkg.line }, url);
+    else if (!pkg.has("source") || ((type === "legacy" || type === undefined) && isPublicPypi(url))) out.add({ ecosystem: "pypi", name, version, line: pkg.line });
+    else out.leaveOut("pypi", name, version, type === "directory" || type === "file");
   }
   return out;
 }
@@ -188,8 +197,12 @@ export function parseUvLock(content: string): Collected {
   for (const pkg of packages) {
     const name = pkg.str("name"), version = pkg.str("version"), source = pkg.table("source");
     if (!name || !source) { out.problem(pkg.line); continue; }
-    if (isPublicPypi(source.str("registry") ?? source.str("url") ?? "")) out.add({ ecosystem: "pypi", name, version, direct: direct.has(name), line: pkg.line });
-    else out.leaveOut("pypi", name, version);
+    const url = source.str("url"), found = { name, version, direct: direct.has(name), line: pkg.line };
+    // The files are downloaded from the addresses listed here, whatever the registry is.
+    const files = [...pkg.tables("wheels"), ...[pkg.table("sdist")].filter(t => t !== undefined)];
+    if (url) addFile(out, found, url);
+    else if (isPublicPypi(source.str("registry") ?? "") && files.every(f => isPublicPypi(f.str("url") ?? ""))) out.add({ ecosystem: "pypi", ...found });
+    else out.leaveOut("pypi", name, version, ["virtual", "editable", "directory", "path"].some(k => source.has(k)));
   }
   return out;
 }

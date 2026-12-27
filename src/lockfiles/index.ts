@@ -6,7 +6,7 @@ import { Collected, LockfileError, type LockPackage } from "./common.js";
 import { parsePackageLock } from "./npm.js";
 import { parsePnpmLock } from "./pnpm.js";
 import { parsePipfileLock, parsePoetryLock, parseRequirements, parseUvLock, type Requirements } from "./python.js";
-import { npmDefaults, uvUsesOtherIndex } from "./registry.js";
+import { Settings } from "./registry.js";
 import { parseYarnLock } from "./yarn.js";
 
 export interface LockfileSummary {
@@ -31,14 +31,28 @@ function decode(bytes: Buffer): string {
   return new TextDecoder(encoding).decode(bytes); // also drops a byte-order mark
 }
 
-async function parse(root: string, path: string, content: string): Promise<Collected> {
+/** Requirements files can name their own encoding, and some encodings hide lines. */
+function readRequirements(bytes: Buffer): Requirements {
+  const content = decode(bytes);
+  for (const line of content.split("\n", 2)) {
+    const name = /^#.*?coding[:=]\s*([-\w.]+)/.exec(line)?.[1];
+    if (name && !/^(?:utf[-_]?8(?:[-_]sig)?|(?:us[-_]?)?ascii)$/i.test(name)) throw new LockfileError("lockfile_encoding_unsupported", 1);
+  }
+  return parseRequirements(content);
+}
+
+async function parse(settings: Settings, path: string, content: string): Promise<Collected> {
   switch (posix.basename(path)) {
-    case "package-lock.json": case "npm-shrinkwrap.json": return parsePackageLock(content, await npmDefaults(root, path));
-    case "yarn.lock": return parseYarnLock(content, await npmDefaults(root, path));
-    case "pnpm-lock.yaml": return parsePnpmLock(content, await npmDefaults(root, path));
+    case "package-lock.json": case "npm-shrinkwrap.json": return parsePackageLock(content, await settings.npmDefault(path));
+    case "yarn.lock": return parseYarnLock(content, await settings.npmDefault(path));
+    case "Pipfile.lock": return parsePipfileLock(content);
     case "poetry.lock": return parsePoetryLock(content);
     case "uv.lock": return parseUvLock(content);
-    default: return parsePipfileLock(content);
+    default: { // pnpm-lock.yaml, or pnpm-lock.<branch>.yaml
+      const npmDefault = await settings.npmDefault(path), out = parsePnpmLock(content, npmDefault);
+      await settings.pnpm(path);
+      return out;
+    }
   }
 }
 
@@ -60,7 +74,7 @@ async function readIncluded(root: string, path: string, budget: Budget): Promise
   try {
     const real = relative(await realpath(root), await realpath(join(root, path)));
     if (real === ".." || real.startsWith(`..${sep}`) || !(await budget.allows(join(root, path)))) return undefined;
-    return parseRequirements(decode(await readFile(join(root, path))));
+    return readRequirements(await readFile(join(root, path)));
   } catch { return undefined; }
 }
 
@@ -71,7 +85,7 @@ interface Includes {
   tainted: Set<string>;
   /** Included files that were not checked. */
   unread: Set<string>;
-  /** Files read because another file includes them with -r. */
+  /** Files read because another file includes them. A constraints file can also choose what gets installed. */
   added: Map<string, Requirements>;
 }
 
@@ -89,19 +103,18 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
     if (result) return result;
     targets.set(path, result = { inside: new Set(), outside: false });
     for (const include of file.includes) {
-      const target = posix.normalize(posix.join(posix.dirname(path), include.path.replaceAll("\\", "/")));
-      if (/^[a-z][a-z0-9+.-]*:/i.test(include.path) || /^[/\\]/.test(include.path) || target === ".." || target.startsWith("../")) {
-        if (out.unread.size <= MAX_CHAIN) out.unread.add(include.path);
+      const target = posix.normalize(posix.join(posix.dirname(path), include));
+      // A backslash is a separator, an escape or part of the name, depending on the installer and the system.
+      if (/^[a-z][a-z0-9+.-]*:|^\/|\\/i.test(include) || target === ".." || target.startsWith("../")) {
+        if (out.unread.size <= MAX_CHAIN) out.unread.add(include);
         result.outside = true;
         continue;
       }
       result.inside.add(target);
-      if (!include.constraint) installed.add(target);
       if (result.inside.size > MAX_CHAIN) break; // reported below
     }
     return result;
   };
-  const installed = new Set<string>();
   for (const start of found.keys()) {
     const chain = new Set([start]);
     let other = false;
@@ -121,7 +134,7 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
     }
     if (other) for (const path of chain) out.tainted.add(path);
   }
-  for (const [path, file] of known) if (file && !found.has(path) && installed.has(path)) out.added.set(path, file);
+  for (const [path, file] of known) if (file && !found.has(path)) out.added.set(path, file);
   return out;
 }
 
@@ -129,7 +142,7 @@ export async function readLockfiles(root: string, paths: string[]): Promise<Lock
   const out: LockfileScan = { summary: { files: [], left_out: 0, includes_not_read: 0 }, packages: [], errors: [], skipped: [] };
   const parsed: { path: string; collected: Collected }[] = [];
   const requirements = new Map<string, Requirements>();
-  const budget = new Budget();
+  const budget = new Budget(), settings = new Settings(root);
   for (const path of paths) {
     let bytes: Buffer;
     try {
@@ -137,23 +150,23 @@ export async function readLockfiles(root: string, paths: string[]): Promise<Lock
       bytes = await readFile(join(root, path));
     } catch { out.skipped.push({ path, reason: "file_unreadable" }); continue; }
     try {
-      const content = decode(bytes);
       if (path.toLowerCase().endsWith(".txt")) {
-        const file = parseRequirements(content);
+        const file = readRequirements(bytes);
         requirements.set(path, file);
         parsed.push({ path, collected: file.collected });
-      } else parsed.push({ path, collected: await parse(root, path, content) });
+      } else parsed.push({ path, collected: await parse(settings, path, decode(bytes)) });
     } catch (e) {
       out.errors.push({ path, error: e instanceof LockfileError ? e.message : "lockfile_unreadable" });
     }
   }
   const { tainted, unread, added } = await followIncludes(root, requirements, budget);
   for (const [path, file] of added) parsed.push({ path, collected: file.collected });
+  for (const path of [...requirements.keys(), ...added.keys()]) if (await settings.uvUsesOtherIndex(path)) tainted.add(path);
+  for (const [path, collected] of settings.packages) parsed.push({ path, collected });
   const leftOut = new Set<string>();
   for (const { path, collected } of parsed) {
     if (collected.error) out.errors.push({ path, error: collected.error });
-    const withheld = tainted.has(path) || (collected.packages[0]?.ecosystem === "pypi" && path.toLowerCase().endsWith(".txt") && await uvUsesOtherIndex(root, path));
-    if (withheld) for (const p of collected.packages.splice(0)) collected.leaveOut(p.ecosystem, p.name, p.version);
+    if (tainted.has(path)) for (const p of collected.packages.splice(0)) collected.leaveOut(p.ecosystem, p.name, p.version);
     for (const key of collected.leftOut) leftOut.add(key);
     for (const p of collected.packages) out.packages.push({ ...p, path });
     out.summary.files.push({ path, packages: collected.packages.length, left_out: collected.leftOut.size, elsewhere: collected.leftOut.size - collected.local.size });

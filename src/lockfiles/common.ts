@@ -78,6 +78,8 @@ export class Collected {
 }
 
 function hostOf(url: string): string | undefined {
+  // Installers disagree about addresses with a user name, a backslash or an encoded host, so those are not public.
+  if (!/^https?:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?#]|$)/i.test(url) || /[\\\s]/.test(url)) return undefined;
   try {
     const u = new URL(url);
     return u.protocol === "https:" || u.protocol === "http:" ? u.host.replace(/\.(?=$|:)/, "") : undefined;

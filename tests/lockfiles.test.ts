@@ -741,7 +741,7 @@ describe("spellings that installers and scanners read differently", () => {
       "v/evil": { version: "6.6.6", resolved: tgz("evil", "6.6.6") } } }));
     await put("uv.lock", `version = 1\n[[package]]\nname = "evil-uv"\nversion = "6.6.6"\nsource = { url = "https://files.pythonhosted.org/packages/aa/evil_uv-6.6.6.tar.gz" }\n`);
     await put("poetry.lock", `[[package]]\nname = "evil-poetry"\nversion = "6.6.6"\n[package.source]\ntype = "url"\nurl = "https://files.pythonhosted.org/packages/aa/evil_poetry-6.6.6.tar.gz"\n[metadata]\nlock-version = "2.0"\n`);
-    expect((await read()).ids).toEqual(["npm:evil@6.6.6", "pypi:evil-poetry@6.6.6", "pypi:evil-uv@6.6.6"]);
+    expect((await read()).ids).toEqual(["npm:evil@6.6.6", "pypi:evil-poetry@6.6.6", "pypi:evil-uv@6.6.6", "pypi:evil_poetry@6.6.6", "pypi:evil_uv@6.6.6"]);
   });
 
   it("shows a warning, not a check mark, when one package comes from elsewhere", async () => {
@@ -754,6 +754,95 @@ describe("spellings that installers and scanners read differently", () => {
     expect(r.out).toContain("not checked, because they come from another registry, git or a URL: 1 package(s) in package-lock.json");
     expect(r.out).not.toContain("evil");
   });
+});
+
+describe("ways to install something that the main file does not show", () => {
+  const PNPM = "lockfileVersion: '9.0'\npackages:\n  good@1.0.0:\n    resolution: {integrity: x}\n";
+  const FILE = "https://files.pythonhosted.org/packages/aa/good-1.0.0.tar.gz";
+
+  it.each(["# coding: unicode_escape", "\n#-*- coding=utf-7 -*-", "# vim: set fileencoding:latin-1 :"])("does not trust a requirements file that names its encoding: %j", async line => {
+    await put("requirements.txt", `${line}\ngood==1.0.0 #\\nevil==6.6.6\n`);
+    await put("other/requirements.txt", "# -*- coding: utf-8 -*-\ngood==1.0.0\n");
+    const scan = await read();
+    expect(scan.errors).toEqual([{ path: "requirements.txt", error: "lockfile_encoding_unsupported (line 1)" }]);
+    expect(scan.ids).toEqual(["pypi:good@1.0.0"]);
+  });
+
+  it("does not guess which file an include with a backslash means", async () => {
+    await put("requirements.txt", "-r req\\evil.txt\ngood==1.0.0\n");
+    await put("req/evil.txt", "good==1.0.0\n");
+    const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 1 });
+  });
+
+  it.each([
+    `good @ https://evil.test/evil-1.0.tar.gz#${FILE}`, `good @ https://evil.test/e.tar.gz?a=${FILE}`, `https://evil.test/e.tar.gz#${FILE}`,
+    `good @ https://files.pythonhosted.org\\.evil.test/good-1.0.0.tar.gz`, `good @ https://files.pythonhosted.org@evil.test/good-1.0.0.tar.gz`,
+    `good @ https://x@files.pythonhosted.org/good-1.0.0.tar.gz`,
+  ])("does not take another address for PyPI: %s", async line => {
+    await put("requirements.txt", `${line}\n`);
+    const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary.files[0]).toMatchObject({ elsewhere: 1 });
+  });
+
+  it("checks pnpm branch lockfiles, config dependencies and the version field", async () => {
+    await put("pnpm-lock.yaml", PNPM + "    version: 6.6.6\n");
+    await put("pnpm-lock.feature.yaml", PNPM.replace("good@1.0.0", "evil-branch@6.6.6"));
+    await put("pnpm-workspace.yaml", `configDependencies:\n  evil-a: 6.6.6+sha512-x\n  evil-b:\n    tarball: ${tgz("evil-b", "6.6.6")}\n    integrity: 6.6.6+sha512-x\n`);
+    await put("package.json", JSON.stringify({ pnpm: { configDependencies: { "evil-c": "6.6.6+sha512-x" } } }));
+    const scan = await read();
+    expect(scan.ids).toEqual(["npm:evil-a@6.6.6", "npm:evil-b@6.6.6", "npm:evil-branch@6.6.6", "npm:evil-c@6.6.6", "npm:good@1.0.0", "npm:good@6.6.6"]);
+    expect(scan.packages.find(p => p.name === "evil-a")!.path).toBe("pnpm-workspace.yaml");
+  });
+
+  it("checks what npm 6 installs from a version 2 file", async () => {
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 2, packages: { "node_modules/good": { version: "1.0.0" } },
+      dependencies: { good: { version: "1.0.0" }, evil: { version: "6.6.6" } } }));
+    expect((await read()).packages.map(p => p.name)).toEqual(["good", "evil"]);
+  });
+
+  it("leaves out npm packages when the project replaces the public registry, whatever the lockfile says", async () => {
+    await put(".npmrc", "registry=https://npm.acme.test/\n");
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0", resolved: tgz("good", "1.0.0") } } }));
+    const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary.files[0]).toMatchObject({ elsewhere: 1 });
+  });
+
+  it("reads where uv.lock files really come from, and does not count the project itself", async () => {
+    const pkg = (name: string, url: string) => `[[package]]\nname = "${name}"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\nwheels = [{ url = "${url}" }]\n`;
+    await put("uv.lock", `version = 1\n${pkg("good", FILE)}${pkg("evil", "https://evil.test/evil-1.0.0-py3-none-any.whl")}`
+      + `[[package]]\nname = "app"\nversion = "0.1.0"\nsource = { virtual = "." }\n`);
+    const scan = await read();
+    expect(scan.ids).toEqual(["pypi:good@1.0.0"]);
+    expect(scan.summary.files[0]).toMatchObject({ left_out: 2, elsewhere: 1 });
+  });
+
+  it("checks what uv overrides in a requirements file, once", async () => {
+    await put("pyproject.toml", `[tool.uv]\noverride-dependencies = ["good==6.6.6", "other>=2", "x @ https://evil.test/x-1.0.tar.gz"]\n`);
+    await put("requirements.txt", "good==1.0.0\n");
+    await put("b/requirements.txt", "good==1.0.0\n");
+    const scan = await read();
+    expect(scan.ids).toEqual(["pypi:good@1.0.0", "pypi:good@1.0.0", "pypi:good@6.6.6"]);
+    expect(scan.summary.files).toContainEqual({ path: "pyproject.toml", packages: 1, left_out: 1, elsewhere: 1 });
+  });
+
+  it("reports a Yarn lockfile when the settings give it another name", async () => {
+    await put("yarn.lock", "__metadata:\n  version: 6\n");
+    await put(".yarnrc.yml", "lockfileFilename: other.lock\n");
+    expect((await read()).errors).toEqual([{ path: "yarn.lock", error: "registry_settings_unreadable" }]);
+  });
+
+  it("stays fast when many files share large settings", async () => {
+    await put("pyproject.toml", `[tool.uv]\noverride-dependencies = [${'"a==1",'.repeat(120_000)}]\n`);
+    await put("pnpm-workspace.yaml", `configDependencies:\n${Array.from({ length: 40_000 }, (_, i) => `  a${i}: 1.0.0+x\n`).join("")}`);
+    for (let i = 0; i < 50; i++) { await put(`r${i}/requirements.txt`, "a==1\n"); await put(`p${i}/pnpm-lock.yaml`, PNPM); }
+    const started = Date.now();
+    await read();
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, 20_000);
 });
 
 describe("private names", () => {
@@ -791,13 +880,13 @@ describe("private names", () => {
 });
 
 describe("requirements files that include others", () => {
-  it("checks files included with -r whatever their name, but not constraints", async () => {
+  it("checks files included with -r or -c whatever their name", async () => {
     await put("requirements.txt", "-r deps/base.in\n-c deps/limits.in\n");
     await put("deps/base.in", "-r more.in\nevil==6.6.6\n");
     await put("deps/more.in", "evil-b==1.0\n");
-    await put("deps/limits.in", "unused==1.0\n");
+    await put("deps/limits.in", "evil-c==1.0\n");
     const scan = await read();
-    expect(scan.ids).toEqual(["pypi:evil-b@1.0", "pypi:evil@6.6.6"]);
+    expect(scan.ids).toEqual(["pypi:evil-b@1.0", "pypi:evil-c@1.0", "pypi:evil@6.6.6"]);
     expect(scan.summary.includes_not_read).toBe(0);
   });
 

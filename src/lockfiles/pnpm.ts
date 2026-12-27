@@ -1,5 +1,5 @@
 /** pnpm-lock.yaml, lockfileVersion 5 to 9. */
-import { addNpm, Collected, hasScheme, isPublicNpm, LockfileError, splitAt, type NpmDefault } from "./common.js";
+import { addNpm, Collected, hasScheme, isObject, isPublicNpm, LockfileError, splitAt, text, type NpmDefault } from "./common.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
 const DEP_FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
@@ -70,7 +70,26 @@ function parseDocument(doc: YamlMap, out: Collected, npmDefault: NpmDefault): vo
     if (!id || known === false || resolution?.has("type") || resolution?.has("directory") || resolution?.has("repo")) {
       out.leaveOut("npm", id?.name ?? splitAt(spec).name, id?.version ?? spec);
     } else if (known || npmDefault(id.name)) {
-      addNpm(out, { ...id, direct: direct.has(`${id.name}@${id.version}`), line }, tarball);
+      const pkg = { ...id, direct: direct.has(`${id.name}@${id.version}`), line };
+      addNpm(out, pkg, tarball);
+      // pnpm installs the version of this field when it is there.
+      const version = entry.str("version");
+      if (version && version !== id.version) out.add({ ecosystem: "npm", ...pkg, version });
     } else out.leaveOut("npm", id.name, id.version);
   }
+}
+
+/** `configDependencies`, which pnpm installs before anything else, from its settings: `name: version+integrity` or an object. */
+export function configDependencies(entries: [string, unknown][], npmDefault: NpmDefault): Collected {
+  const out = new Collected();
+  for (const [name, value] of entries) {
+    const fields = value instanceof YamlMap ? { integrity: value.str("integrity"), tarball: value.str("tarball") }
+      : isObject(value) ? { integrity: text(value.integrity), tarball: text(value.tarball) } : { integrity: text(value), tarball: undefined };
+    const version = fields.integrity?.split("+")[0];
+    if (!version) { out.problem(); continue; }
+    if (fields.tarball ? isPublicNpm(fields.tarball) : npmDefault(name)) {
+      addNpm(out, { name, version: /^\d+\.\d+\.\d+/.test(version) ? version : undefined, direct: true }, fields.tarball);
+    } else out.leaveOut("npm", name, version);
+  }
+  return out;
 }
