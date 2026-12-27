@@ -2,8 +2,11 @@
 import { addNpm, closingQuote, Collected, hasScheme, isPublicNpm, LockfileError, splitAt, type NpmDefault } from "./common.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
-export function parseYarnLock(content: string, npmDefault: NpmDefault): Collected {
-  if (content.trim() === "") return new Collected(); // an empty yarn.lock is how Yarn marks a project root
+/** `specs`: what the entries of a classic yarn.lock are for, as written in package.json files. */
+type YarnLock = Collected & { specs?: Set<string> };
+
+export function parseYarnLock(content: string, npmDefault: NpmDefault): YarnLock {
+  if (content.trim() === "") return Object.assign(new Collected(), { specs: new Set<string>() }); // an empty yarn.lock is how Yarn marks a project root
   return /^__metadata:/m.test(content) ? parseBerry(content, npmDefault) : parseClassic(content, npmDefault);
 }
 
@@ -41,8 +44,8 @@ function classicHeader(line: string, no: number): string[] {
  * Accepts only the layout Yarn writes. Yarn itself also reads other spellings, such as quoted field names; those
  * are an error here, because a field that is overlooked can change what gets installed.
  */
-function parseClassic(content: string, npmDefault: NpmDefault): Collected {
-  const out = new Collected();
+function parseClassic(content: string, npmDefault: NpmDefault): YarnLock {
+  const out = Object.assign(new Collected(), { specs: new Set<string>() });
   let entry: { specs: string[]; line: number; fields: Map<string, string>; inList: boolean } | undefined;
   const finish = () => {
     if (!entry) return;
@@ -51,6 +54,7 @@ function parseClassic(content: string, npmDefault: NpmDefault): Collected {
     const url = resolved && hasScheme(resolved) ? resolved : undefined;
     const seen = new Set<string>();
     for (const spec of specs) {
+      out.specs.add(spec);
       let { name, rest } = splitAt(spec);
       if (rest.startsWith("npm:")) ({ name, rest } = splitAt(rest.slice(4)));
       // No URL (an offline mirror, for example): a range means the default registry, a path or URL does not.
