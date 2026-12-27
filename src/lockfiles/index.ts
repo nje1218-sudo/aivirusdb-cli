@@ -34,8 +34,8 @@ function decode(bytes: Buffer): string {
 /** Requirements files can name their own encoding, and some encodings hide lines. */
 function readRequirements(bytes: Buffer): Requirements {
   const content = decode(bytes);
-  for (const line of content.split("\n", 2)) {
-    const name = /^#.*?coding[:=]\s*([-\w.]+)/.exec(line)?.[1];
+  for (const line of content.split("\n", 2)) { // only at line feeds, like pip
+    const name = /^#[\s\S]*?coding[:=]\s*([-\w.]+)/.exec(line)?.[1];
     if (name && !/^(?:utf[-_]?8(?:[-_]sig)?|(?:us[-_]?)?ascii)$/i.test(name)) throw new LockfileError("lockfile_encoding_unsupported", 1);
   }
   return parseRequirements(content);
@@ -98,15 +98,19 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
   const out: Includes = { tainted: new Set(), unread: new Set(), added: new Map() };
   /** Per file: where its includes point, each once, with the ones outside the project left out. */
   const targets = new Map<string, { inside: Set<string>; outside: boolean }>();
-  const resolve = (path: string, file: Requirements) => {
+  const realRoot = await realpath(root);
+  const resolve = async (path: string, file: Requirements) => {
     let result = targets.get(path);
     if (result) return result;
     targets.set(path, result = { inside: new Set(), outside: false });
-    for (const include of file.includes) {
-      const target = posix.normalize(posix.join(posix.dirname(path), include));
+    for (const include of new Set(file.includes)) {
+      if (out.unread.size > MAX_CHAIN) { result.outside = true; break; }
+      // The system follows links before `..`, so the path cannot be shortened as text.
+      let target = "";
+      try { target = relative(realRoot, await realpath(`${realRoot}/${posix.dirname(path)}/${include}`)).split(sep).join("/"); } catch { /* missing */ }
       // A backslash is a separator, an escape or part of the name, depending on the installer and the system.
-      if (/^[a-z][a-z0-9+.-]*:|^\/|\\/i.test(include) || target === ".." || target.startsWith("../")) {
-        if (out.unread.size <= MAX_CHAIN) out.unread.add(include);
+      if (/^[a-z][a-z0-9+.-]*:|^\/|\\/i.test(include) || target === "" || target === ".." || target.startsWith("../")) {
+        out.unread.add(include);
         result.outside = true;
         continue;
       }
@@ -122,7 +126,7 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
       if (!known.has(path)) known.set(path, await readIncluded(root, path, budget));
       const file = known.get(path);
       if (!file) { out.unread.add(path); other = true; continue; }
-      const { inside, outside } = resolve(path, file);
+      const { inside, outside } = await resolve(path, file);
       other ||= file.otherIndex || outside;
       for (const target of inside) chain.add(target);
       if (chain.size > MAX_CHAIN) {
@@ -138,7 +142,7 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
   return out;
 }
 
-export async function readLockfiles(root: string, paths: string[]): Promise<LockfileScan> {
+export async function readLockfiles(root: string, paths: string[], settingsFiles: string[] = []): Promise<LockfileScan> {
   const out: LockfileScan = { summary: { files: [], left_out: 0, includes_not_read: 0 }, packages: [], errors: [], skipped: [] };
   const parsed: { path: string; collected: Collected }[] = [];
   const requirements = new Map<string, Requirements>();
@@ -162,6 +166,11 @@ export async function readLockfiles(root: string, paths: string[]): Promise<Lock
   const { tainted, unread, added } = await followIncludes(root, requirements, budget);
   for (const [path, file] of added) parsed.push({ path, collected: file.collected });
   for (const path of [...requirements.keys(), ...added.keys()]) if (await settings.uvUsesOtherIndex(path)) tainted.add(path);
+  if (requirements.size) await settings.uvOverrides(settingsFiles, tainted.size > 0);
+  for (const path of settingsFiles) {
+    const error = await settings.problem(path);
+    if (error) out.errors.push({ path, error });
+  }
   for (const [path, collected] of settings.packages) parsed.push({ path, collected });
   const leftOut = new Set<string>();
   for (const { path, collected } of parsed) {

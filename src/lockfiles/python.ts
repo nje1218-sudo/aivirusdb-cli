@@ -154,6 +154,8 @@ export function parseRequirements(content: string): Requirements {
   return { collected, otherIndex, includes };
 }
 
+const plainName = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
+
 /** Add a package that is installed from one address: when the file there has another name or version, both are checked. */
 function addFile(out: Collected, pkg: { name: string; version?: string; direct?: boolean; line?: number }, url: string): void {
   if (!isPublicPypi(url)) { out.leaveOut("pypi", pkg.name, pkg.version); return; }
@@ -201,7 +203,15 @@ export function parseUvLock(content: string): Collected {
     // The files are downloaded from the addresses listed here, whatever the registry is.
     const files = [...pkg.tables("wheels"), ...[pkg.table("sdist")].filter(t => t !== undefined)];
     if (url) addFile(out, found, url);
-    else if (isPublicPypi(source.str("registry") ?? "") && files.every(f => isPublicPypi(f.str("url") ?? ""))) out.add({ ecosystem: "pypi", ...found });
+    else if (isPublicPypi(source.str("registry") ?? "") && files.every(f => isPublicPypi(f.str("url") ?? ""))) {
+      out.add({ ecosystem: "pypi", ...found });
+      // uv installs the listed file even when it belongs to another package.
+      for (const f of files) {
+        const file = pypiFile(f.str("url")!);
+        if (!file) out.problem(pkg.line);
+        else if (plainName(file.name) !== plainName(name)) out.add({ ecosystem: "pypi", ...found, ...file });
+      }
+    }
     else out.leaveOut("pypi", name, version, ["virtual", "editable", "directory", "path"].some(k => source.has(k)));
   }
   return out;

@@ -26,7 +26,7 @@ const PYPI_VERSION = /^[0-9A-Za-z][\w.!+-]*$/;
 
 /**
  * The version an installer reads from this spelling: npm ignores `+build` and leading zeros (`1.0.01+x` is
- * 1.0.1), and PyPI ignores zeros at the end (`1.0.0.0.0` is 1.0.0). Other spellings are returned as they are.
+ * 1.0.1), and PyPI ignores a `v`, leading zeros and zeros at the end (`v1.0.0.0.0` is 1.0.0). Other spellings are returned as they are.
  */
 export function plainVersion(ecosystem: string, version: string): string {
   const v = version.trim();
@@ -35,10 +35,12 @@ export function plainVersion(ecosystem: string, version: string): string {
     const pre = m?.[4] ?? m?.[5];
     return m ? `${m[1]}.${m[2]}.${m[3]}${pre ? `-${pre}` : ""}` : v;
   }
-  if (ecosystem === "pypi" && /^\d+(?:\.\d+){3,}$/.test(v)) {
-    const parts = v.split(".");
-    while (parts.length > 3 && /^0+$/.test(parts[parts.length - 1]!)) parts.pop();
-    return parts.join(".");
+  if (ecosystem === "pypi" && v.length <= 128) {
+    const m = /^v?(\d+(?:\.\d+)*)(.*)$/i.exec(v);
+    if (!m) return v;
+    const parts = m[1]!.split(".").map(p => p.replace(/^0+(?=\d)/, ""));
+    if (!m[2]) while (parts.length > 3 && parts[parts.length - 1] === "0") parts.pop();
+    return parts.join(".") + m[2]!;
   }
   return v;
 }
