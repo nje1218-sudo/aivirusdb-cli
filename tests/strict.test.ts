@@ -177,9 +177,27 @@ describe("--strict", () => {
     expect((await run(["--lockfiles", "--strict"])).code).toBe(0);
   });
 
+  it("gives up on an endless reply", async () => {
+    await put("requirements.txt", "a==1.0.0\n");
+    let sent = 0;
+    const endless = () => new Response(new ReadableStream({ pull(c) { sent += 1_000_000; c.enqueue(new Uint8Array(1_000_000)); } }));
+    const r = await run(["--lockfiles", "--strict"], endless);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("api_response_invalid");
+    expect(sent).toBeLessThan(20_000_000);
+  });
+
+  it("prints no characters that hide or reorder text", async () => {
+    await put("a\u202eb\u200bc/requirements.txt", "%%%\n");
+    for (const format of ["text", "github", "json"]) {
+      const r = await run(["--lockfiles", "--format", format]);
+      expect(r.out + r.summary).toMatch(/a.{1,6}b.{1,6}c\/requirements/);
+      expect(r.out + r.summary).not.toMatch(/[\u200b\u202e]/);
+    }
+  });
+
   it("fails when an included requirements file was not checked", async () => {
-    await put("requirements.txt", "-r requirements/base.txt\nflask==3.0.0\n");
-    await put("requirements/base.txt", "langflow==1.8.0\n");
+    await put("requirements.txt", "-r base/missing.txt\nflask==3.0.0\n");
     expect((await run(["--lockfiles"])).code).toBe(0);
     const r = await run(["--lockfiles", "--strict"]);
     expect(r.code).toBe(1);

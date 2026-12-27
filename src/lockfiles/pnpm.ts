@@ -15,6 +15,8 @@ function parseKey(key: string, slashes: boolean): { name: string; version: strin
 
 export function parsePnpmLock(content: string, npmDefault: NpmDefault): Collected {
   const out = new Collected();
+  // Version 13 is one JSON-like object, which this reader does not support.
+  if (/^\{/m.test(content)) throw new LockfileError("lockfile_version_unsupported");
   const docs = parseYaml(content);
   if (docs.length === 0) throw new LockfileError("lockfile_shape_invalid");
   for (const doc of docs) parseDocument(doc, out, npmDefault);
@@ -34,7 +36,7 @@ function parseDocument(doc: YamlMap, out: Collected, npmDefault: NpmDefault): vo
       for (const [name, dep] of importer.map(field) ?? []) {
         const version = dep instanceof YamlMap ? dep.str("version") : typeof dep === "string" ? dep : undefined;
         if (!version) continue;
-        if (version.startsWith("link:")) { out.leaveOut("npm", name, version); continue; }
+        if (version.startsWith("link:")) { out.leaveOut("npm", name, version, true); continue; }
         // An aliased dependency points at the full key of the real package.
         const target = parseKey(version, slashes) ?? parseKey(`${name}${slashes ? "/" : "@"}${version}`, slashes);
         if (target) direct.add(`${target.name}@${target.version}`);

@@ -4,7 +4,7 @@
  * Only well-known file names are read. Nothing is followed outside the
  * project root (symlinks are skipped) and large files are ignored.
  */
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
 export type FileKind = "mcp_config" | "skill_file";
@@ -22,6 +22,9 @@ const MAX_DEPTH = 12;
 export const MAX_LOCKFILE_BYTES = 20_000_000;
 const MAX_LOCKFILES = 100;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".venv", "venv", "__pycache__", "vendor", "target"]);
+
+/** Folders that no installer takes a lockfile from. The other SKIP_DIRS are still searched for lockfiles. */
+const NO_LOCKFILES = new Set(["node_modules", ".git"]);
 
 const MCP_NAMES = new Set(["mcp.json", ".mcp.json", "claude_desktop_config.json", "mcp_config.json"]);
 const RULE_NAMES = new Set([
@@ -49,7 +52,24 @@ const LOCK_NAMES = new Set([
 /** True for the lockfiles that --lockfiles reads, by file name. */
 export function isLockfile(relPath: string): boolean {
   const name = relPath.slice(relPath.lastIndexOf("/") + 1);
-  return LOCK_NAMES.has(name) || (name.startsWith("requirements") && name.endsWith(".txt"));
+  return LOCK_NAMES.has(name) || isRequirements(relPath);
+}
+
+/** `*requirements*.txt` in any case, or any `.txt` in a folder named `requirements`. */
+export function isRequirements(relPath: string): boolean {
+  return /(?:^|\/)(?:[^/]*requirements[^/]*|requirements\/[^/]+)\.txt$/i.test(relPath);
+}
+
+/** Lockfiles of installers this scanner cannot read. */
+const UNSUPPORTED = /^(?:bun\.lockb?|pdm\.lock|pylock(?:\.[^.]+)?\.toml)$/;
+
+/** A linked folder needs no search of its own when it points at one that is searched anyway. */
+async function searchedAnyway(root: string, link: string): Promise<boolean> {
+  try {
+    if (!(await stat(link)).isDirectory()) return true; // a file: linked lockfiles are handled by name
+    const real = relative(await realpath(root), await realpath(link)).split(sep);
+    return real[0] !== ".." && !real.some(part => NO_LOCKFILES.has(part));
+  } catch { return true; } // it leads nowhere
 }
 
 export interface DiscoverResult {
@@ -68,7 +88,7 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
   const limit = (reason: string, path: string) => { if (!reached.has(reason)) { reached.add(reason); skipped.push({ path, reason }); } };
   const done = () => reached.has("too_many_files") && (!options.lockfiles || reached.has("too_many_lockfiles"));
 
-  async function walk(dir: string, depth: number): Promise<void> {
+  async function walk(dir: string, depth: number, lockfilesOnly: boolean): Promise<void> {
     const here = relative(root, dir).split(sep).join("/") || ".";
     if (depth > MAX_DEPTH) return limit("folder_too_deep", here);
     let entries;
@@ -85,11 +105,12 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
       const rel = relative(root, full).split(sep).join("/");
       const lockfile = options.lockfiles === true && isLockfile(rel);
       if (entry.isSymbolicLink()) {
-        if (lockfile) skipped.push({ path: rel, reason: "symlink_not_followed" });
+        if (lockfile || (options.lockfiles && !(await searchedAnyway(root, full)))) skipped.push({ path: rel, reason: "symlink_not_followed" });
         continue;
       }
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) await walk(full, depth + 1);
+        const only = lockfilesOnly || SKIP_DIRS.has(entry.name);
+        if (!only || (options.lockfiles && !NO_LOCKFILES.has(entry.name))) await walk(full, depth + 1, only);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -99,7 +120,8 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
         else lockfiles.push(rel);
         continue;
       }
-      const kind = classify(rel);
+      if (options.lockfiles && UNSUPPORTED.test(entry.name)) { skipped.push({ path: rel, reason: "format_not_supported" }); continue; }
+      const kind = lockfilesOnly ? null : classify(rel);
       if (!kind) continue;
       if (files.length >= MAX_FILES) { limit("too_many_files", rel); continue; }
       const info = await lstat(full);
@@ -111,6 +133,6 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
     }
   }
 
-  await walk(root, 0);
+  await walk(root, 0, false);
   return { files, lockfiles, skipped };
 }

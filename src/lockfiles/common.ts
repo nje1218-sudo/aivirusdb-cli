@@ -20,14 +20,35 @@ export interface LockPackage {
 }
 
 const NPM_NAME = /^(?:@[\w.~-]+\/)?[\w.~!'()*-]+$/;
-const NPM_VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
+const NPM_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+|[A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]*)?$/;
 const PYPI_NAME = /^[A-Za-z0-9][\w.-]*$/;
 const PYPI_VERSION = /^[0-9A-Za-z][\w.!+-]*$/;
+
+/**
+ * The version an installer reads from this spelling: npm ignores `+build` and leading zeros (`1.0.01+x` is
+ * 1.0.1), and PyPI ignores zeros at the end (`1.0.0.0.0` is 1.0.0). Other spellings are returned as they are.
+ */
+export function plainVersion(ecosystem: string, version: string): string {
+  const v = version.trim();
+  if (ecosystem === "npm") {
+    const m = v.length <= 128 ? /^[v=]?0*(\d+)\.0*(\d+)\.0*(\d+)(?:-([0-9A-Za-z.-]+)|([A-Za-z][0-9A-Za-z.-]*))?(?:\+[0-9A-Za-z.-]*)?$/.exec(v) : null;
+    const pre = m?.[4] ?? m?.[5];
+    return m ? `${m[1]}.${m[2]}.${m[3]}${pre ? `-${pre}` : ""}` : v;
+  }
+  if (ecosystem === "pypi" && /^\d+(?:\.\d+){3,}$/.test(v)) {
+    const parts = v.split(".");
+    while (parts.length > 3 && /^0+$/.test(parts[parts.length - 1]!)) parts.pop();
+    return parts.join(".");
+  }
+  return v;
+}
 
 /** What one lockfile contained. Names of left-out packages stay in `leftOut`, which is only ever counted. */
 export class Collected {
   readonly packages: LockPackage[] = [];
   readonly leftOut = new Set<string>();
+  /** The part of `leftOut` that is in the project itself: workspaces, links and local paths. */
+  readonly local = new Set<string>();
   private problems = 0;
   private firstProblem?: number;
 
@@ -39,8 +60,10 @@ export class Collected {
   }
 
   /** Not from the public registry: count it, never send it. */
-  leaveOut(ecosystem: LockEcosystem, name: string, version = ""): void {
-    this.leftOut.add(`${ecosystem}|${name}|${version}`);
+  leaveOut(ecosystem: LockEcosystem, name: string, version = "", local = false): void {
+    const key = `${ecosystem}|${name}|${version}`;
+    this.leftOut.add(key);
+    if (local) this.local.add(key);
   }
 
   /** An entry that could not be understood. The rest of the file is still used. */
@@ -57,7 +80,7 @@ export class Collected {
 function hostOf(url: string): string | undefined {
   try {
     const u = new URL(url);
-    return u.protocol === "https:" || u.protocol === "http:" ? u.host : undefined;
+    return u.protocol === "https:" || u.protocol === "http:" ? u.host.replace(/\.(?=$|:)/, "") : undefined;
   } catch { return undefined; }
 }
 const NPM_HOSTS = new Set(["registry.npmjs.org", "registry.yarnpkg.com"]);

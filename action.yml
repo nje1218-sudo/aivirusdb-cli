@@ -54,7 +54,7 @@ runs:
       working-directory: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        npm ci --no-audit --no-fund --loglevel=error
+        npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
         npm run build --silent
 
     - name: Scan
@@ -71,6 +71,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -uo pipefail
+        case "$INPUT_PATH" in -*) INPUT_PATH="./$INPUT_PATH" ;; esac # not an option
         args=(scan "$INPUT_PATH" --format github --fail-on "$INPUT_FAIL_ON")
         if [ -n "$INPUT_GITHUB_SCOPES" ]; then args+=(--github-scopes "$INPUT_GITHUB_SCOPES"); fi
         for flag in "lockfiles:$INPUT_LOCKFILES" "strict:$INPUT_STRICT"; do

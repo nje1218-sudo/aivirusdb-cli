@@ -2,15 +2,15 @@
  * GitHub Actions output: workflow-command annotations (shown inline on the PR
  * diff) and a Markdown job summary.
  */
-import { actionLines, actionsHeading, orderedActions, sources, versionList } from "./actions.js";
+import { actionLines, actionsHeading, omittedNote, orderedActions, sources, versionList } from "./actions.js";
 import { isLockfile } from "./discover.js";
 import { lockfileLine, lookupWarning } from "./format.js";
-import { nothingChecked, type ProjectScan } from "./scan.js";
+import { elsewhereNote, nothingChecked, type ProjectScan } from "./scan.js";
 import type { Severity } from "./engine/index.js";
 
 // https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
 function escapeData(value: string): string {
-  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/g, " ").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 function escapeProperty(value: string): string {
   return escapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
@@ -65,10 +65,12 @@ export function strictAnnotations(scan: ProjectScan): string[] {
   return scan.incomplete.map(i => `::error title=AIVirusDB check incomplete (strict)::${escapeData(i.detail)}`);
 }
 
+const UNREAD_REASONS = new Set(["format_not_supported", "symlink_not_followed", "too_many_lockfiles", "folder_too_deep", "folder_unreadable"]);
+
 function unreadLockfiles(scan: ProjectScan): { path: string; why: string }[] {
   if (!scan.lockfiles) return [];
   return [...scan.errors.map(e => ({ path: e.path, why: e.error })), ...scan.skipped.map(s => ({ path: s.path, why: s.reason }))]
-    .filter(x => isLockfile(x.path));
+    .filter(x => isLockfile(x.path) || UNREAD_REASONS.has(x.why));
 }
 
 function cell(value: string): string {
@@ -77,7 +79,7 @@ function cell(value: string): string {
 
 /** Untrusted text as inline code: a backtick would end the code span. */
 function code(value: string): string {
-  return `\`${value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ").replace(/`/g, "'")}\``;
+  return `\`${value.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/`/g, "'")}\``;
 }
 
 const MAX_STEP_PACKAGES = 50;
@@ -86,19 +88,20 @@ const VERDICT_ORDER = { affected: 0, unknown: 1, not_known_affected: 2 };
 /** The API's suggested steps per package, affected packages first. */
 function stepsMarkdown(scan: ProjectScan): string[] {
   if (scan.advisories.status !== "checked") return [];
-  const packages = scan.advisories.result.packages.filter(p => p.actions?.length)
+  const packages = scan.advisories.result.packages.filter(p => p.actions?.length || p.actions_omitted)
     .sort((a, b) => VERDICT_ORDER[a.verdict] - VERDICT_ORDER[b.verdict]);
   if (!packages.length) return [];
   const lines = ["### What to do", ""];
   for (const p of packages.slice(0, MAX_STEP_PACKAGES)) {
     const name = `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`;
-    lines.push(`**${code(name)}** · ${p.verdict.replace(/_/g, " ")} · ${actionsHeading(p)}`, "");
+    lines.push(`**${code(name)}** · ${p.verdict.replace(/_/g, " ")} · ${actionsHeading(p) ?? omittedNote(p)}`, "");
     orderedActions(p).forEach((a, i) => {
       const versions = versionList(a), { shown, more } = sources(a);
       const links = shown.map(b => `[${b.id.replace(/_/g, "\\_")}](${b.url})`).join(", ");
       lines.push(`${i + 1}. ${code(a.text)}${versions ? `<br>${code(versions)}` : ""}${links ? `<br>Source: ${links}${more ? ` and ${more} more` : ""}` : ""}`);
     });
     lines.push("");
+    if (p.actions?.length && p.actions_omitted) lines.push(`${omittedNote(p)}`, "");
   }
   if (packages.length > MAX_STEP_PACKAGES) lines.push(`Steps for ${packages.length - MAX_STEP_PACKAGES} more package(s) are not shown here.`, "");
   return lines;
@@ -123,9 +126,9 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
     }
   }
   const files = scan.reports.filter(r => r.target_kind !== "permission_set").length;
-  const warning = lookupWarning(scan), nothing = nothingChecked(scan), unread = unreadLockfiles(scan);
+  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), unread = unreadLockfiles(scan);
   // With --lockfiles, a check mark means that the dependencies were looked up.
-  const partial = !!scan.lockfiles && (!!nothing || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
+  const partial = !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
   const lines = [
     `## AIVirusDB scan ${failed ? "❌" : warning || partial ? "⚠️" : "✅"}`,
     "",
@@ -139,6 +142,7 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
   }
   if (warning) lines.push(`> **Warning:** ${code(warning)}`, "");
   if (nothing) lines.push(`> **Warning:** ${code(nothing)}`, "");
+  if (elsewhere) lines.push(`> **Note:** ${code(elsewhere)}`, "");
   for (const { path, why } of unread) lines.push(`> **Warning:** ${code(path)} was not fully checked: ${code(why)}`, "");
   if (rows.length) lines.push("| Severity | Rule | Finding | Where |", "|---|---|---|---|", ...rows, "");
   else lines.push("No known issues found. This means no rule or advisory matched; it is not a guarantee of safety.", "");

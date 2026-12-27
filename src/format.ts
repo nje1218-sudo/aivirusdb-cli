@@ -1,11 +1,11 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
-import { includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
+import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
 
-/** Paths and package names are untrusted: keep each report line on one line, so none can start a new one. */
-const oneLine = (line: string) => line.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
+/** Paths and package names are untrusted: keep each report line on one line, so none can start a new one, and drop characters that are invisible or reorder text. */
+const oneLine = (line: string) => line.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ");
 
 /** Shown when a lookup started but did not finish; null when it finished or no key is set. */
 export function lookupWarning(scan: ProjectScan): string | null {
@@ -76,6 +76,8 @@ export function formatText(scan: ProjectScan): string {
   if (warning) lines.push(`! WARNING: ${warning}`);
   const nothing = nothingChecked(scan);
   if (nothing) lines.push(`! WARNING: ${nothing}`);
+  const elsewhere = elsewhereNote(scan);
+  if (elsewhere) lines.push(`! ${elsewhere}`);
   lines.push(total === 0
     ? "No known issues found. This means no rule or advisory matched; it is not a guarantee of safety."
     : `${total} issue(s) found.`);

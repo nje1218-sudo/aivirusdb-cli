@@ -38,6 +38,24 @@ const OPTIONS: Record<string, OptionKind> = {
   "--all-releases": "value", "--only-final": "value", "--uploaded-prior-to": "value",
   "--prefer-binary": "flag", "--require-hashes": "flag", "--pre": "flag",
 };
+function trimBackslashes(s: string): string {
+  let start = 0, end = s.length;
+  while (start < end && s[start] === "\\") start++;
+  while (end > start && s[end - 1] === "\\") end--;
+  return s.slice(start, end);
+}
+
+/** Name and version of a file on PyPI's own file host, which a requirement can name by URL. */
+function pypiFile(requirement: string): { name: string; version: string } | undefined {
+  const text = requirement.split(/\s;/)[0]!.trim(), url = text.slice(Math.max(0, text.lastIndexOf("https://")));
+  if (/\s/.test(url) || !isPublicPypi(url)) return undefined;
+  try {
+    const file = decodeURIComponent(new URL(url).pathname).split("/").pop()!;
+    const m = /^([^-]+)-([^-]+)(?:-[^-]+)?-[^-]+-[^-]+-[^-]+\.whl$/.exec(file) ?? /^(.+)-([^-]+)\.(?:tar\.gz|tar\.bz2|zip|tgz)$/.exec(file);
+    return m ? { name: m[1]!, version: m[2]! } : undefined;
+  } catch { return undefined; }
+}
+
 const LONG_OPTIONS = Object.keys(OPTIONS).filter(o => o.startsWith("--"));
 
 /** Like pip, accept a long option cut short as long as it can only mean one thing. */
@@ -95,11 +113,14 @@ export function parseRequirements(content: string): Requirements {
   for (let i = 0; i < lines.length; i++) {
     const no = i + 1;
     const parts = [lines[i]!];
-    while (parts[parts.length - 1]!.endsWith("\\") && !parts[parts.length - 1]!.trimStart().startsWith("#") && i + 1 < lines.length) {
+    const comment = (s: string) => s.trimStart().startsWith("#");
+    while (parts[parts.length - 1]!.endsWith("\\") && !comment(parts[parts.length - 1]!) && i + 1 < lines.length) {
       const next = lines[++i]!;
-      parts.push(parts.pop()!.slice(0, -1), next.trimStart().startsWith("#") ? ` ${next}` : next);
+      parts.push(comment(next) ? ` ${next}` : next);
     }
-    const line = withoutComment(parts.join("")).trim();
+    // Like pip, drop every backslash at the ends of a continued line.
+    const joined = parts.length === 1 && !parts[0]!.endsWith("\\") ? parts[0]! : parts.map(p => comment(p) ? p : trimBackslashes(p)).join("");
+    const line = withoutComment(joined).trim();
     if (line === "") continue;
 
     // A requirement, options, or a requirement followed by options.
@@ -114,14 +135,16 @@ export function parseRequirements(content: string): Requirements {
       if (kind === "index") otherIndex ||= !isPublicPypi(value);
       else if (kind === "links" || kind === "no_index") otherIndex = true;
       else if (kind === "include" || kind === "constraint") includes.push({ path: value, constraint: kind === "constraint" });
-      else if (kind === "editable") collected.leaveOut("pypi", value);
+      else if (kind === "editable") collected.leaveOut("pypi", value, "", !hasScheme(value));
     }
     if (requirement === "") continue;
 
     const m = /^([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*([\s\S]*)$/.exec(requirement);
     const after = m?.[2] ?? "";
     if (after.startsWith("@") || /^[^;\s]*[/\\]/.test(requirement) || hasScheme(requirement) || /^\S+\.(?:whl|zip|tar\.gz|tgz)(?:\s|$)/i.test(requirement)) {
-      collected.leaveOut("pypi", requirement); // a URL, a VCS address or a local path
+      const file = pypiFile(requirement);
+      if (file) collected.add({ ecosystem: "pypi", ...file, direct: true, line: no });
+      else collected.leaveOut("pypi", requirement, "", !after.startsWith("@") && !hasScheme(requirement)); // a URL, a VCS address or a local path
       continue;
     }
     const specifier = after.split(";")[0]!.trim();
@@ -140,7 +163,7 @@ export function parsePoetryLock(content: string): Collected {
     if (!name || !version) { out.problem(pkg.line); continue; }
     // Poetry writes a source only for packages that do not come from PyPI.
     const source = pkg.table("source"), type = source?.str("type"), url = source?.str("url") ?? "";
-    if (!pkg.has("source") || ((type === "legacy" || type === undefined) && isPublicPypi(url))) out.add({ ecosystem: "pypi", name, version, line: pkg.line });
+    if (!pkg.has("source") || ((type === "legacy" || type === "url" || type === undefined) && isPublicPypi(url))) out.add({ ecosystem: "pypi", name, version, line: pkg.line });
     else out.leaveOut("pypi", name, version);
   }
   return out;
@@ -165,7 +188,7 @@ export function parseUvLock(content: string): Collected {
   for (const pkg of packages) {
     const name = pkg.str("name"), version = pkg.str("version"), source = pkg.table("source");
     if (!name || !source) { out.problem(pkg.line); continue; }
-    if (isPublicPypi(source.str("registry") ?? "")) out.add({ ecosystem: "pypi", name, version, direct: direct.has(name), line: pkg.line });
+    if (isPublicPypi(source.str("registry") ?? source.str("url") ?? "")) out.add({ ecosystem: "pypi", name, version, direct: direct.has(name), line: pkg.line });
     else out.leaveOut("pypi", name, version);
   }
   return out;

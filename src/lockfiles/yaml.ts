@@ -15,12 +15,30 @@ export class YamlMap extends Map<string, Yaml> {
 }
 
 const MAX_DEPTH = 64;
-const ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", "0": "\0", " ": " ", '"': '"', "/": "/", "\\": "\\" };
+const ESCAPES: Record<string, string> = {
+  "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+  N: "\x85", _: "\xa0", L: "\u2028", P: "\u2029",
+};
 
-function unquote(raw: string): string {
+/** YAML white space is the space only (tabs are refused); String.trim would also drop, for example, a no-break space. */
+const trimStart = (s: string) => s.replace(/^ +/, "");
+function trimEnd(s: string): string {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === " ") end--;
+  return s.slice(0, end);
+}
+const trim = (s: string) => trimEnd(trimStart(s));
+
+/** The text of a quoted scalar, or undefined when it has an escape YAML does not define. */
+function unquote(raw: string): string | undefined {
   if (raw[0] === "'") return raw.slice(1, -1).replaceAll("''", "'");
-  return raw.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|([\s\S]))/g, (_m, x?: string, u?: string, c?: string) =>
-    x ?? u ? String.fromCharCode(parseInt((x ?? u)!, 16)) : ESCAPES[c!] ?? c!);
+  let ok = true;
+  const text = raw.slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([\s\S]))/g, (_m, x?: string, u?: string, U?: string, c?: string) => {
+    const hex = x ?? u ?? U, code = hex ? parseInt(hex, 16) : 0;
+    if (hex ? code > 0x10ffff : !Object.hasOwn(ESCAPES, c!)) { ok = false; return ""; }
+    return hex ? String.fromCodePoint(code) : ESCAPES[c!]!;
+  });
+  return ok ? text : undefined;
 }
 
 /** End index of a quoted string starting at `open`, or -1. `''` is an escaped quote in single-quoted YAML. */
@@ -32,12 +50,18 @@ function quoteEnd(s: string, open: number): number {
 }
 
 const isItem = (text: string) => text === "-" || text.startsWith("- ");
-const isMark = (line: string) => line.trimEnd() === "---" || line.trimEnd() === "...";
+const isMark = (line: string) => trimEnd(line) === "---" || trimEnd(line) === "...";
 
 class Reader {
   private i = 0;
   private readonly lines: string[];
-  constructor(content: string) { this.lines = content.split(/\r?\n/); }
+  constructor(content: string) {
+    this.lines = content.split(/\r?\n/);
+    // js-yaml ends a line at a lone carriage return and refuses control characters.
+    this.i = this.lines.findIndex(line => /[\x00-\x08\x0b-\x1f\x7f]/.test(line));
+    if (this.i >= 0) this.fail();
+    this.i = 0;
+  }
 
   fail(code = "lockfile_yaml_invalid"): never { throw new LockfileError(code, Math.min(this.i + 1, this.lines.length)); }
 
@@ -45,11 +69,11 @@ class Reader {
   private peek(): { indent: number; text: string } | undefined {
     for (; this.i < this.lines.length; this.i++) {
       const line = this.lines[this.i]!;
-      const text = line.trim();
+      const text = trim(line);
       if (text === "" || text.startsWith("#")) continue;
       if (isMark(line)) return undefined;
-      const indent = line.length - line.trimStart().length;
-      if (line.slice(0, indent).includes("\t")) this.fail();
+      const indent = line.length - trimStart(line).length;
+      if (line.includes("\t") || /^(?:---|\.\.\.)/.test(line)) this.fail("lockfile_yaml_unsupported");
       return { indent, text };
     }
     return undefined;
@@ -78,7 +102,7 @@ class Reader {
     const out: Yaml[] = [];
     for (let l = this.peek(); l && l.indent >= indent && isItem(l.text); l = this.peek()) {
       if (l.indent > indent) this.fail();
-      const rest = l.text.slice(1).trim();
+      const rest = trim(l.text.slice(1));
       if (rest !== "" && (isItem(rest) || this.keyEnd(rest) >= 0)) out.push(this.compact(indent, l.text, depth));
       else out.push(this.value(rest, indent, depth));
     }
@@ -87,7 +111,7 @@ class Reader {
 
   /** `- key: value` or `: key: value`: read the rest of the line as a block of its own. */
   private compact(indent: number, text: string, depth: number): Yaml {
-    const rest = text.slice(1).trimStart();
+    const rest = trimStart(text.slice(1));
     const inner = indent + text.length - rest.length;
     this.lines[this.i] = " ".repeat(inner) + rest;
     return this.block(inner, depth + 1);
@@ -105,11 +129,12 @@ class Reader {
   }
 
   private key(raw: string): string {
-    const text = raw.trim();
+    const text = trim(raw);
     if (text[0] === '"' || text[0] === "'") {
       if (quoteEnd(text, 0) !== text.length - 1) this.fail();
-      return unquote(text);
+      return unquote(text) ?? this.fail("lockfile_yaml_unsupported");
     }
+    if (text === "<<") this.fail("lockfile_yaml_unsupported"); // merges another map into this one
     if (text === "" || /^[&*!%@`|>{}[\],]/.test(text)) this.fail();
     return text;
   }
@@ -125,13 +150,13 @@ class Reader {
         this.i++;
         const next = this.peek();
         if (!next || next.indent !== indent || !(next.text === ":" || next.text.startsWith(": "))) this.fail();
-        const rest = next.text.slice(1).trim();
+        const rest = trim(next.text.slice(1));
         value = rest !== "" && this.keyEnd(rest) >= 0 ? this.compact(indent, next.text, depth) : this.value(rest, indent, depth);
       } else {
         const end = this.keyEnd(l.text);
         if (end < 0) this.fail();
         key = this.key(l.text.slice(0, end));
-        value = this.value(l.text.slice(end + 1).trim(), indent, depth);
+        value = this.value(trim(l.text.slice(end + 1)), indent, depth);
       }
       if (out.has(key)) { this.i = line - 1; this.fail("lockfile_duplicate_key"); }
       out.set(key, value);
@@ -145,7 +170,7 @@ class Reader {
     if (rest === "" || rest.startsWith("#")) {
       this.i++;
       const next = this.peek();
-      if (next && (next.indent > indent || (next.indent === indent && isItem(next.text) && !isItem(this.lines[this.i - 1]!.trim())))) {
+      if (next && (next.indent > indent || (next.indent === indent && isItem(next.text) && !isItem(trim(this.lines[this.i - 1]!))))) {
         return this.block(next.indent, depth + 1);
       }
       return "";
@@ -154,14 +179,14 @@ class Reader {
       const parts: string[] = [];
       for (this.i++; this.i < this.lines.length; this.i++) {
         const line = this.lines[this.i]!;
-        if (line.trim() !== "" && line.length - line.trimStart().length <= indent) break;
-        parts.push(line.trim());
+        if (trim(line) !== "" && line.length - trimStart(line).length <= indent) break;
+        parts.push(trim(line));
       }
       return parts.join("\n");
     }
     if (rest[0] === '"' || rest[0] === "'" || rest[0] === "{" || rest[0] === "[") return this.flowValue(rest, depth);
     if (/^[&*!%@`\],}]/.test(rest)) this.fail("lockfile_yaml_unsupported");
-    const plain = (s: string) => { const c = s.indexOf(" #"); return (c < 0 ? s : s.slice(0, c)).trimEnd(); };
+    const plain = (s: string) => { const c = s.indexOf(" #"); return trimEnd((c < 0 ? s : s.slice(0, c))); };
     const parts = [plain(rest)];
     this.i++;
     for (let l = this.peek(); l && l.indent > indent; l = this.peek()) {
@@ -179,7 +204,7 @@ class Reader {
     this.flowText = first;
     this.pos = 0;
     const value = this.flow(depth);
-    const tail = this.flowText.slice(this.pos).trim();
+    const tail = trim(this.flowText.slice(this.pos));
     if (tail !== "" && !tail.startsWith("#")) this.fail();
     this.i++;
     return value;
@@ -187,8 +212,14 @@ class Reader {
 
   private more(): void {
     if (++this.i >= this.lines.length) this.fail();
-    this.flowText = this.lines[this.i]!.trim();
+    this.flowText = this.flowLine();
     this.pos = 0;
+  }
+
+  private flowLine(): string {
+    const line = trim(this.lines[this.i]!);
+    if (line.includes("\t")) this.fail("lockfile_yaml_unsupported");
+    return line;
   }
 
   /** Next non-space character in the flow text, reading further lines when needed. */
@@ -205,18 +236,21 @@ class Reader {
     if (c === '"' || c === "'") {
       let end = quoteEnd(this.flowText, this.pos);
       for (let wrapped = 0; end < 0; wrapped++) { // a quoted string wrapped over a few lines
+        if (this.flowText.endsWith("\\")) this.fail("lockfile_yaml_unsupported"); // an escaped line break
         if (++this.i >= this.lines.length || wrapped >= 50) this.fail();
-        this.flowText += ` ${this.lines[this.i]!.trim()}`;
+        this.flowText += ` ${this.flowLine()}`;
         end = quoteEnd(this.flowText, this.pos);
       }
       const raw = this.flowText.slice(this.pos, end + 1);
       this.pos = end + 1;
-      return unquote(raw);
+      return unquote(raw) ?? this.fail("lockfile_yaml_unsupported");
     }
     if (/[&*!%@`|>]/.test(c)) this.fail("lockfile_yaml_unsupported");
     const start = this.pos;
     while (this.pos < this.flowText.length && !stop.test(this.flowText.slice(this.pos, this.pos + 2))) this.pos++;
-    return this.flowText.slice(start, this.pos).trim();
+    const text = trim(this.flowText.slice(start, this.pos));
+    if (text.includes(" #") || text === "<<") this.fail("lockfile_yaml_unsupported");
+    return text;
   }
 
   private flow(depth: number): Yaml {

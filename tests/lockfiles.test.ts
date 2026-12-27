@@ -521,7 +521,7 @@ describe("registry settings", () => {
     await put("requirements/index.txt", "--extra-index-url https://pypi.acme.test/simple\n");
     const scan = await read();
     expect(scan.ids).toEqual(["pypi:flask@3.0.0"]);
-    expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 1 });
+    expect(scan.summary).toMatchObject({ left_out: 1, includes_not_read: 0 });
   });
 
   it("does not open includes outside the project, and sends nothing because they might set another index", async () => {
@@ -652,6 +652,7 @@ describe("malformed lockfiles", () => {
     ["pnpm-lock.yaml", "", "lockfile_shape_invalid"],
     ["pnpm-lock.yaml", "packages: {}\n", "lockfile_shape_invalid"],
     ["pnpm-lock.yaml", "lockfileVersion: '12.0'\n", "lockfile_version_unsupported"],
+    ["pnpm-lock.yaml", "---\nlockfileVersion: '9.0'\n\n---\n{\n\t\"lockfileVersion\": \"13.0\",\n}\n", "lockfile_version_unsupported"],
     ["pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages:\n  a: &x {b: c}\n", "lockfile_yaml_unsupported (line 3)"],
     ["pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages:\n  a: {b: c\n", "lockfile_yaml_invalid (line 4)"],
     ["pnpm-lock.yaml", "<<<<<<< HEAD\nlockfileVersion: '9.0'\n", "lockfile_yaml_invalid (line 1)"],
@@ -693,7 +694,145 @@ describe("malformed lockfiles", () => {
   }, 20_000);
 });
 
+describe("spellings that installers and scanners read differently", () => {
+  const EVIL = tgz("evil", "6.6.6");
+  it.each([
+    ["yarn.lock", `good@^1.0.0:\n  version "1.0.0"\n  "resolved" "${EVIL}#00"\n`],
+    ["yarn.lock", `good@^1.0.0:\n  version "1.0.0"\n  resolved  "${EVIL}#00"\n`],
+    ["yarn.lock", `good@^1.0.0:\n  version "1.0.0"\n\tresolved "${EVIL}#00"\n`],
+    ["yarn.lock", `good@^1.0.0:\n  version "1.0.0"\n  resolved "${tgz("good", "1.0.0")}#00"\n  resolved "${EVIL}#00"\n`],
+    ["yarn.lock", `__metadata:\n  version: 8\n\n"good@npm:^1.0.0":\n  version: 1.0.0\n  resolution:\t"evil@npm:6.6.6"\n`],
+    ["pnpm-lock.yaml", `lockfileVersion: '9.0'\npackages:\n  good@1.0.0:\n    resolution:\t{tarball: ${EVIL}}\n`],
+    ["pnpm-lock.yaml", `lockfileVersion: '9.0'\npackages:\n  good@1.0.0:\n    resolution: {integrity: x}\r    resolution: {tarball: ${EVIL}}\n`],
+    ["pnpm-lock.yaml", `lockfileVersion: '9.0'\npackages:\n  good@1.0.0:\n    <<: {resolution: {tarball: ${EVIL}}}\n`],
+    ["pnpm-lock.yaml", `lockfileVersion: '9.0'\npackages:\n  "good\\q@1.0.0":\n    resolution: {integrity: x}\n`],
+  ])("%s: is an error when the layout is not the one the installer writes (%#)", async (file, content) => {
+    await put(file, content);
+    const scan = await read();
+    expect(scan.errors).toEqual([{ path: file, error: expect.stringMatching(/^lockfile_(yarn|yaml)_/) }]);
+    expect(scan.ids).toEqual([]);
+  });
+
+  it("reads every YAML escape", async () => {
+    await put("pnpm-lock.yaml", `lockfileVersion: '9.0'\npackages:\n  "\\U00000065v\\u0069\\x6c@6.6.6":\n    resolution: {integrity: x}\n`);
+    expect((await read()).ids).toEqual(["npm:evil@6.6.6"]);
+  });
+
+  it("sends the version an installer reads", async () => {
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(
+      [["langflow", "1.0.0+x"], ["a/node_modules/langflow", "01.0.0"], ["b/node_modules/langflow", "1.0.00"], ["other", "1.0.0-rc.1+b"], ["canary", "1.0.6--canary.9.0"]]
+        .map(([name, version]) => [`node_modules/${name}`, { version }])) }));
+    await put("requirements.txt", "langflow==1.0.0.0.0.0.0\n");
+    const r = await run();
+    expect(r.code).toBe(1);
+    expect(r.sent.sort()).toEqual(["npm:canary@1.0.6--canary.9.0", "npm:langflow@1.0.0", "npm:other@1.0.0-rc.1", "pypi:langflow@1.0.0"]);
+  });
+
+  it("finds pins that end in a backslash, and files named by a PyPI address", async () => {
+    await put("requirements.txt", "evil==6.6.6\\\n\ngood==1.0.0 \\\n  --hash=sha256:00\n"
+      + "x @ https://files.pythonhosted.org/packages/aa/evil_a-1.0.tar.gz#sha256=00\nhttps://files.pythonhosted.org/packages/aa/evil_b-2.0-py3-none-any.whl\n");
+    const scan = await read();
+    expect(scan.ids).toEqual(["pypi:evil@6.6.6", "pypi:evil_a@1.0", "pypi:evil_b@2.0", "pypi:good@1.0.0"]);
+    expect(scan.errors).toEqual([]);
+  });
+
+  it("checks linked folders and URL sources that are filled from the public registry", async () => {
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/evil": { resolved: "v/evil", link: true },
+      "v/evil": { version: "6.6.6", resolved: tgz("evil", "6.6.6") } } }));
+    await put("uv.lock", `version = 1\n[[package]]\nname = "evil-uv"\nversion = "6.6.6"\nsource = { url = "https://files.pythonhosted.org/packages/aa/evil_uv-6.6.6.tar.gz" }\n`);
+    await put("poetry.lock", `[[package]]\nname = "evil-poetry"\nversion = "6.6.6"\n[package.source]\ntype = "url"\nurl = "https://files.pythonhosted.org/packages/aa/evil_poetry-6.6.6.tar.gz"\n[metadata]\nlock-version = "2.0"\n`);
+    expect((await read()).ids).toEqual(["npm:evil@6.6.6", "pypi:evil-poetry@6.6.6", "pypi:evil-uv@6.6.6"]);
+  });
+
+  it("shows a warning, not a check mark, when one package comes from elsewhere", async () => {
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" },
+      "node_modules/w": { resolved: "packages/w", link: true } } }));
+    expect((await run()).out).not.toContain("not checked");
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" },
+      "node_modules/evil": { version: "6.6.6", resolved: tgz("evil", "6.6.6", "npm.acme.test") } } }));
+    const r = await run();
+    expect(r.out).toContain("not checked, because they come from another registry, git or a URL: 1 package(s) in package-lock.json");
+    expect(r.out).not.toContain("evil");
+  });
+});
+
+describe("private names", () => {
+  const PRIVATE = "https://pypi.acme.test/simple";
+  it.each([
+    ["pyproject.toml", `[[tool.uv.index]]\nurl = "${PRIVATE}"\n`],
+    ["pyproject.toml", `[tool.uv.pip]\nextra-index-url = ["${PRIVATE}"]\n`],
+    ["pyproject.toml", `[tool."\\u0075v"]\nindex-url = "${PRIVATE}"\n`],
+    ["uv.toml", `index-url = "${PRIVATE}"\n`],
+    ["uv.toml", "broken = [\n"],
+  ])("sends nothing from a requirements file when %s names another index (%#)", async (file, content) => {
+    await put(file, content);
+    await put("app/requirements.txt", "acme-internal==1.0\n");
+    const scan = await read();
+    expect(scan.ids).toEqual([]);
+    expect(scan.summary.left_out).toBe(1);
+  });
+
+  it("still sends when the uv settings name PyPI only", async () => {
+    await put("pyproject.toml", `[[tool.uv.index]]\nurl = "https://pypi.org/simple"\n`);
+    await put("requirements.txt", "flask==3.0.0\n");
+    expect((await read()).ids).toEqual(["pypi:flask@3.0.0"]);
+  });
+
+  it("looks for registry settings up to the top of the git checkout, not further", async () => {
+    await put(".npmrc", "registry=https://npm.acme.test/\n");
+    await put("repo/app/pnpm-lock.yaml", "lockfileVersion: '9.0'\npackages:\n  acme-internal@1.0.0:\n    resolution: {integrity: x}\n");
+    const ids = async () => (await readLockfiles(join(root, "repo", "app"), ["pnpm-lock.yaml"])).packages.length;
+    await put("repo/.git/HEAD", "");
+    expect(await ids()).toBe(1);
+    await rm(join(root, "repo", ".git"), { recursive: true });
+    await put(".git/HEAD", "");
+    expect(await ids()).toBe(0);
+  });
+});
+
+describe("requirements files that include others", () => {
+  it("checks files included with -r whatever their name, but not constraints", async () => {
+    await put("requirements.txt", "-r deps/base.in\n-c deps/limits.in\n");
+    await put("deps/base.in", "-r more.in\nevil==6.6.6\n");
+    await put("deps/more.in", "evil-b==1.0\n");
+    await put("deps/limits.in", "unused==1.0\n");
+    const scan = await read();
+    expect(scan.ids).toEqual(["pypi:evil-b@1.0", "pypi:evil@6.6.6"]);
+    expect(scan.summary.includes_not_read).toBe(0);
+  });
+
+  it("stays fast when many files include one file with many includes", async () => {
+    await put("big.txt", "-r a\n".repeat(3_000_000));
+    for (let i = 0; i < 99; i++) await put(`d${i}/requirements.txt`, "-r ../big.txt\n");
+    const started = Date.now();
+    await read();
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 30_000);
+});
+
 describe("discovery of lockfiles", () => {
+  it("searches build folders, and reports linked folders and formats it cannot read", async () => {
+    for (const dir of ["build", "dist", "vendor", "target", "venv"]) await put(`${dir}/app/requirements.txt`, "");
+    await put("Requirements.txt", "");
+    await put("requirements/base.txt", "");
+    for (const name of ["bun.lock", "pdm.lock", "pylock.dev.toml"]) await put(name, "");
+    await put("vendor/mcp.json", "{}");
+    await symlink(join(root, "requirements"), join(root, "inside"));
+    await symlink(tmpdir(), join(root, "outside"));
+    const found = await discover(root, { lockfiles: true });
+    expect(found.lockfiles.sort()).toEqual(["Requirements.txt", "build/app/requirements.txt", "dist/app/requirements.txt", "requirements/base.txt",
+      "target/app/requirements.txt", "vendor/app/requirements.txt", "venv/app/requirements.txt"]);
+    expect(found.files).toEqual([]);
+    expect(found.skipped).toEqual([{ path: "bun.lock", reason: "format_not_supported" }, { path: "outside", reason: "symlink_not_followed" },
+      { path: "pdm.lock", reason: "format_not_supported" }, { path: "pylock.dev.toml", reason: "format_not_supported" }]);
+    expect((await discover(root)).skipped).toEqual([]);
+  });
+
+  it("stops reading when the files are too large together", async () => {
+    for (const dir of ["a", "b", "c", "d"]) await put(`${dir}/requirements.txt`, Buffer.alloc(19_000_000, 10));
+    expect((await read()).skipped).toEqual([{ path: "d/requirements.txt", reason: "lockfiles_too_large_together" }]);
+  });
+
   it("skips vendored folders, and reports oversized files, symlinks and the count limit", async () => {
     await put("node_modules/x/package-lock.json", "{}");
     await put("a/yarn.lock", Buffer.alloc(20_000_001, 32));

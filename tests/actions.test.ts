@@ -114,6 +114,27 @@ describe("order of steps", () => {
   });
 });
 
+describe("which steps are shown", () => {
+  const step = (code: string) => ({ code, text: `Text of ${code}.`, basis: [] });
+
+  it("does not put a verify step before a warning not to install", async () => {
+    const { out } = await run([], "affected", { recommended_action: "verify", actions: [step("DO_NOT_INSTALL_OR_UPGRADE"), step("VERIFY")] });
+    expect(out).toContain("1. Text of DO_NOT_INSTALL_OR_UPGRADE.");
+    expect(out).toContain("2. Text of VERIFY.");
+  });
+
+  it("keeps the main step within the limit, accepts digits in codes, and says how many steps are missing", async () => {
+    const actions = [step("ENABLE_2FA"), ...Array.from({ length: 12 }, (_, i) => step(`EXTRA_${i}`)), step("REMOVE"), { code: "BAD" }];
+    const handling = { recommended_action: "remove", actions };
+    const text = await run([], "affected", handling), gh = await run(["--format", "github"], "affected", handling);
+    for (const out of [text.out, gh.out, gh.summary]) {
+      expect(out).toMatch(/1\. `?Text of REMOVE\./);
+      expect(out).toMatch(/2\. `?Text of ENABLE_2FA\./);
+      expect(out).toContain("5 more step(s) from AIVirusDB cannot be shown here.");
+    }
+  });
+});
+
 describe("steps that cannot be trusted", () => {
   it("shortens very long text and drops very long versions and addresses", async () => {
     const actions = [{ code: "VERIFY", text: "x".repeat(50_000), versions: ["9".repeat(5000), "1.0.0"], basis: [{ id: "r1", url: `https://a.test/${"y".repeat(5000)}` }] }];
