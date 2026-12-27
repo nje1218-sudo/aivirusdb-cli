@@ -2,11 +2,13 @@
 import { addNpm, closingQuote, Collected, hasScheme, isPublicNpm, LockfileError, splitAt, type NpmDefault } from "./common.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
-/** `specs`: what the entries of a classic yarn.lock are for, as written in package.json files. */
-type YarnLock = Collected & { specs?: Set<string> };
+/** For a classic yarn.lock also what its entries are for, as written in package.json files, and what the entries depend on. */
+interface Classic extends Collected { specs: Set<string>; dependencies: [string, string][] }
+type YarnLock = Classic | Collected & { specs?: undefined };
+const classic = (): Classic => Object.assign(new Collected(), { specs: new Set<string>(), dependencies: [] });
 
 export function parseYarnLock(content: string, npmDefault: NpmDefault): YarnLock {
-  if (content.trim() === "") return Object.assign(new Collected(), { specs: new Set<string>() }); // an empty yarn.lock is how Yarn marks a project root
+  if (content.trim() === "") return classic(); // an empty yarn.lock is how Yarn marks a project root
   return /^__metadata:/m.test(content) ? parseBerry(content, npmDefault) : parseClassic(content, npmDefault);
 }
 
@@ -45,7 +47,7 @@ function classicHeader(line: string, no: number): string[] {
  * are an error here, because a field that is overlooked can change what gets installed.
  */
 function parseClassic(content: string, npmDefault: NpmDefault): YarnLock {
-  const out = Object.assign(new Collected(), { specs: new Set<string>() });
+  const out = classic();
   let entry: { specs: string[]; line: number; fields: Map<string, string>; inList: boolean } | undefined;
   const finish = () => {
     if (!entry) return;
@@ -81,7 +83,12 @@ function parseClassic(content: string, npmDefault: NpmDefault): YarnLock {
       entry = { specs: classicHeader(line, no), line: no, fields: new Map(), inList: false };
       continue;
     }
-    if (entry?.inList && /^ {4}[^\s]/.test(line)) continue; // dependency lists
+    if (entry?.inList && /^ {4}[^\s]/.test(line)) {
+      const m = /^ {4}("(?:[^"\\]|\\.)*"|[^\s"]+) (\S.*)$/.exec(line);
+      if (!m) throw new LockfileError("lockfile_yarn_invalid", no);
+      out.dependencies.push([token(m[1]!, no), token(m[2]!, no)]);
+      continue;
+    }
     const m = /^ {2}([A-Za-z]+)(?:(:)| (\S.*))$/.exec(line);
     if (!entry || !m || entry.fields.has(m[1]!)) throw new LockfileError("lockfile_yarn_invalid", no);
     entry.inList = !!m[2];

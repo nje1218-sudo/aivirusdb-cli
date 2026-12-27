@@ -46,7 +46,8 @@ async function parse(settings: Settings, path: string, content: string): Promise
     case "package-lock.json": case "npm-shrinkwrap.json": return parsePackageLock(content, await settings.npmDefault(path));
     case "yarn.lock": {
       const out = parseYarnLock(content, await settings.npmDefault(path));
-      if (out.specs) for (const needed of await settings.yarnResolutions(path)) if (!out.specs.has(needed)) throw new LockfileError("yarn_lock_without_resolutions");
+      const missing = out.specs ? [...new Set(await settings.yarnComplete(path, out.specs, out.dependencies))] : [];
+      if (missing.length) out.note = `yarn_lock_incomplete: no entry for ${missing.slice(0, 3).map(m => m.slice(0, 100)).join(", ")}${missing.length > 3 ? ` and ${missing.length - 3} more` : ""}`;
       return out;
     }
     case "Pipfile.lock": return parsePipfileLock(content);
@@ -181,7 +182,7 @@ export async function readLockfiles(root: string, paths: string[], settingsFiles
   for (const [path, collected] of settings.packages) parsed.push({ path, collected });
   const leftOut = new Set<string>();
   for (const { path, collected } of parsed) {
-    if (collected.error) out.errors.push({ path, error: collected.error });
+    for (const error of [collected.error, collected.note]) if (error) out.errors.push({ path, error });
     if (tainted.has(path)) for (const p of collected.packages.splice(0)) collected.leaveOut(p.ecosystem, p.name, p.version);
     for (const key of collected.leftOut) leftOut.add(key);
     for (const p of collected.packages) out.packages.push({ ...p, path });
