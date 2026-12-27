@@ -110,7 +110,8 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
       const rel = relative(root, full).split(sep).join("/");
       const lockfile = options.lockfiles === true && isLockfile(rel);
       if (entry.isSymbolicLink()) {
-        if (lockfile || (options.lockfiles && !(await searchedAnyway(root, full)))) skipped.push({ path: rel, reason: "symlink_not_followed" });
+        if (options.lockfiles && isSettingsFile(entry.name) && settings.length < MAX_SETTINGS) settings.push(rel); // reported when read
+        else if (lockfile || (options.lockfiles && !(await searchedAnyway(root, full)))) skipped.push({ path: rel, reason: "symlink_not_followed" });
         continue;
       }
       if (entry.isDirectory()) {

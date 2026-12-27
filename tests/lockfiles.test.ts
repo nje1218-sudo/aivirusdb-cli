@@ -494,7 +494,7 @@ describe("registry settings", () => {
     await symlink(join(root, "elsewhere"), join(root, ".npmrc"));
     const scan = await read();
     expect(scan.ids).toEqual([]);
-    expect(scan.errors).toEqual([{ path: "pnpm-lock.yaml", error: "registry_settings_unreadable" }]);
+    expect(scan.errors).toEqual([{ path: "pnpm-lock.yaml", error: "registry_settings_unreadable" }, { path: ".npmrc", error: "registry_settings_unreadable" }]);
   });
 
   it("gives bundled copies the origin of the package that ships them", async () => {
@@ -832,6 +832,9 @@ describe("ways to install something that the main file does not show", () => {
   it.each([
     [".yarnrc.yml", "lockfileFilename: deps.lock\n"], [".npmrc", "lockfile-dir=node_modules/lk\n"], [".npmrc", "\"lockfile\\u002ddir\"=x\n"], [".npmrc", "replace-registry-host=always\n"],
     [".yarnrc", `--cwd "node_modules/sub"\n`], [".yarnrc", `"--install.cwd" x\n`], ["pnpm-workspace.yaml", "lockfileDir: node_modules/lk\n"],
+    [".yarnrc", "foo bar\r--cwd node_modules/x\n"], [".yarnrc", `--cwd: "node_modules/x"\n`], [".yarnrc", `foo, --cwd "node_modules/x"\n`],
+    [".yarnrc", "--install.no-lockfile true\n"], [".yarnrc", `--mutex "--cwd"\n`], [".yarnrc", `foo:\n  bar x\n`], [".yarnrc.yml", "lockfileFilename: [a]\n"],
+    [".npmrc", "foo=bar\rlockfile-dir=node_modules/x\n"], [".npmrc", "lockfile-dir;x=node_modules/x\n"], [".npmrc", "lockfileDir = x\n"], [".npmrc", "[a]\nregistry=https://registry.npmjs.org\n"],
   ])("reports %s when it changes what gets installed, even without a lockfile next to it: %j", async (file, content) => {
     await put(`app/${file}`, content);
     await put("requirements.txt", "good==1.0.0\n");
@@ -840,9 +843,25 @@ describe("ways to install something that the main file does not show", () => {
     expect(scan.ids).toEqual(["pypi:good@1.0.0"]);
   });
 
+  it("reports uv settings that cannot be read, next to a requirements file", async () => {
+    await put("requirements.txt", "good==1.0.0\n");
+    await put("other.toml", `override-dependencies = ["good==6.6.6"]\n`);
+    await put("app/keep", "");
+    await symlink("../other.toml", join(root, "app/uv.toml"));
+    await put("big/uv.toml", `override-dependencies = ["good==6.6.6"]\n${"#".repeat(1_000_001)}`);
+    expect((await read()).errors.map(e => e.path)).toEqual(["app/uv.toml", "big/uv.toml"]);
+  });
+
+  it("stops at many spellings of one include", async () => {
+    const spelling = (i: number) => i.toString(2).padStart(15, "0").replace(/0/g, "./").replace(/1/g, ".//");
+    await put("requirements.txt", Array.from({ length: 30_000 }, (_, i) => `-r ${spelling(i)}a.txt`).join("\n"));
+    await put("a.txt", "good==1.0.0\n");
+    expect((await read()).summary.includes_not_read).toBe(1);
+  });
+
   it("accepts ordinary installer settings", async () => {
     await put(".npmrc", "engine-strict=true\nsave-exact=true\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\npublic-hoist-pattern[]=*x*\nreplace-registry-host=never\n");
-    await put(".yarnrc", `yarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n`);
+    await put(".yarnrc", `# yarn lockfile v1\n\n\nregistry "https://registry.yarnpkg.com"\nlastUpdateCheck 1600000000000\nyarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n--add.exact true\nnetwork-timeout 600000\n`);
     await put(".yarnrc.yml", "nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn.cjs\n");
     await put("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
     await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));

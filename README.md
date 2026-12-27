@@ -172,7 +172,8 @@ or an include written with a backslash, is reported as not checked.
 
 Installer settings that point to another lockfile or folder, or rewrite package addresses (for example
 `lockfile-dir`, `lockfileFilename`, `--cwd` in `.yarnrc`, `replace-registry-host=always`), are reported as
-`settings_change_what_is_installed` and fail `--strict`.
+`settings_change_what_is_installed` and fail `--strict`. So are
+`.yarnrc` lines that are not a plain key and value, and `--` options there that are not known to be harmless.
 
 ### What is sent
 

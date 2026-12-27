@@ -79,6 +79,8 @@ async function readIncluded(root: string, path: string, budget: Budget): Promise
 }
 
 const MAX_CHAIN = 500;
+/** Different spellings of includes to look up; many can name the same file. */
+const MAX_RESOLVED = 20_000;
 
 interface Includes {
   /** Files with, or that might have, another index somewhere in their chain of includes. */
@@ -99,12 +101,13 @@ async function followIncludes(root: string, found: Map<string, Requirements>, bu
   /** Per file: where its includes point, each once, with the ones outside the project left out. */
   const targets = new Map<string, { inside: Set<string>; outside: boolean }>();
   const realRoot = await realpath(root);
+  let resolved = 0;
   const resolve = async (path: string, file: Requirements) => {
     let result = targets.get(path);
     if (result) return result;
     targets.set(path, result = { inside: new Set(), outside: false });
     for (const include of new Set(file.includes)) {
-      if (out.unread.size > MAX_CHAIN) { result.outside = true; break; }
+      if (out.unread.size > MAX_CHAIN || ++resolved > MAX_RESOLVED) { out.unread.add(include); result.outside = true; break; }
       // The system follows links before `..`, so the path cannot be shortened as text.
       let target = "";
       try { target = relative(realRoot, await realpath(`${realRoot}/${posix.dirname(path)}/${include}`)).split(sep).join("/"); } catch { /* missing */ }
@@ -168,7 +171,7 @@ export async function readLockfiles(root: string, paths: string[], settingsFiles
   for (const path of [...requirements.keys(), ...added.keys()]) if (await settings.uvUsesOtherIndex(path)) tainted.add(path);
   if (requirements.size) await settings.uvOverrides(settingsFiles, tainted.size > 0);
   for (const path of settingsFiles) {
-    const error = await settings.problem(path);
+    const error = await settings.problem(path, requirements.size > 0);
     if (error) out.errors.push({ path, error });
   }
   for (const [path, collected] of settings.packages) parsed.push({ path, collected });

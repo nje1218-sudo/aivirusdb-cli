@@ -21,25 +21,56 @@ interface Registries { fallback?: string; scopes: Map<string, string>; configDep
  * The scanner does not follow them: it reports that the check is incomplete.
  */
 function movesInstall(key: string, value: string): boolean {
-  if (key.startsWith("--")) return /(?:^--|\.)(?:cwd|registry|use-yarnrc)$/.test(key); // .yarnrc: options for every command
   const name = key.replace(/\[\]$/, "").replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
   if (name === "replace-registry-host") return !["never", "npmjs"].includes(value);
   return ["lockfile-dir", "shared-workspace-lockfile-dir", "workspace-dir", "dir", "userconfig", "globalconfig"].includes(name);
 }
 
-/** `registry=URL` and `@scope:registry=URL`; the classic .yarnrc has a space instead of `=`. */
-function parseRc(content: string): Registries {
+const movesInstallError = () => new LockfileError("settings_change_what_is_installed");
+
+function setRegistry(out: Registries, key: string, value: string): void {
+  if (movesInstall(key, value)) throw movesInstallError();
+  if (key === "registry") out.fallback = value;
+  else if (key.startsWith("@") && key.endsWith(":registry")) out.scopes.set(key.slice(0, -9), value);
+}
+
+/** `registry=URL` and `@scope:registry=URL`, read like the `ini` package that npm and pnpm use. */
+function parseNpmrc(content: string): Registries {
   const out: Registries = { scopes: new Map() };
-  const unquote = (s: string) => s.trim().replace(/^["']/, "").replace(/["']$/, "");
-  for (const raw of content.split(/\r?\n/)) {
+  const plain = (s: string) => {
+    const text = s.trim(), quoted = /^(["'])(.*)\1$/.exec(text);
+    return quoted ? quoted[2]! : text.split(/[;#]/, 1)[0]!.trim(); // a comment can follow a key, too
+  };
+  for (const raw of content.split(/[\r\n]+/)) {
+    const line = raw.trim(), cut = line.indexOf("=");
+    if (/^[;#]/.test(line)) continue;
+    if (line.startsWith("[")) throw movesInstallError(); // a section: the lines below it do not count for npm
+    if (cut < 0) continue;
+    const key = plain(line.slice(0, cut));
+    if (/[\\$]/.test(key)) throw movesInstallError(); // written with escapes or variables, it could be any key
+    setRegistry(out, key, plain(line.slice(cut + 1)));
+  }
+  return out;
+}
+
+/** Options in the classic .yarnrc that do not change which packages `yarn install` takes. */
+const YARN_OPTIONS = new Set(["add-integrity", "cache-folder", "check-files", "emoji", "exact", "frozen-lockfile", "ignore-engines",
+  "ignore-optional", "ignore-platform", "ignore-scripts", "ignore-workspace-root-check", "link-duplicates", "mutex", "network-concurrency",
+  "network-timeout", "no-bin-links", "no-emoji", "no-progress", "non-interactive", "offline", "prefer-offline", "production", "pure-lockfile",
+  "silent", "skip-integrity-check", "update-checksums", "verbose"]);
+
+/** The classic .yarnrc: a key and a value per line. Yarn reads more forms than that; those are reported, not guessed at. */
+function parseYarnrc(content: string): Registries {
+  const out: Registries = { scopes: new Map() };
+  for (const raw of content.split(/[\r\n]/)) {
     const line = raw.trim();
-    const cut = line.search(/[=\s]/);
-    if (cut < 0 || line.startsWith("#") || line.startsWith(";")) continue;
-    const key = unquote(line.slice(0, cut)), value = unquote(line.slice(cut).trimStart().replace(/^=/, ""));
-    // Keys written with escapes or variables could be any of the ones below.
-    if (/[\\$]/.test(key) || movesInstall(key, value)) throw new LockfileError("settings_change_what_is_installed");
-    if (key === "registry") out.fallback = value;
-    else if (key.startsWith("@") && key.endsWith(":registry")) out.scopes.set(key.slice(0, -9), value);
+    if (!line || line.startsWith("#")) continue;
+    const m = /^(?:"([^"\\]*)"|([^\s:,"\\]+)):? +(?:"((?:[^"\\]|\\.)*)"|([^\s",]+))(?: +#.*)?$/.exec(line);
+    if (!m) throw movesInstallError();
+    const key = m[1] ?? m[2]!, value = m[3] ?? m[4]!;
+    const option = /^--(?:([^.]+)\.)?(.*)$/.exec(key);
+    if (!option) setRegistry(out, key, value);
+    else if ((option[1] ?? "install") === "install" && (!YARN_OPTIONS.has(option[2]!) || value.startsWith("-"))) throw movesInstallError();
   }
   return out;
 }
@@ -47,7 +78,7 @@ function parseRc(content: string): Registries {
 function parseYarnYaml(content: string): Registries {
   const out: Registries = { scopes: new Map() };
   for (const doc of parseYaml(content)) {
-    if ((doc.str("lockfileFilename") ?? "yarn.lock") !== "yarn.lock") throw new LockfileError("settings_change_what_is_installed");
+    if (doc.has("lockfileFilename") && doc.str("lockfileFilename") !== "yarn.lock") throw movesInstallError();
     out.fallback = doc.str("npmRegistryServer") ?? out.fallback;
     for (const [scope, settings] of doc.map("npmScopes") ?? []) {
       const url = settings instanceof YamlMap ? settings.str("npmRegistryServer") : undefined;
@@ -60,7 +91,7 @@ function parseYarnYaml(content: string): Registries {
 function parsePnpmWorkspace(content: string): Registries {
   const out: Registries = { scopes: new Map() };
   for (const doc of parseYaml(content)) {
-    if (doc.has("lockfileDir")) throw new LockfileError("settings_change_what_is_installed");
+    if (doc.has("lockfileDir")) throw movesInstallError();
     out.fallback = doc.str("registry") ?? out.fallback;
     for (const [scope, url] of doc.map("registries") ?? []) {
       if (typeof url !== "string") continue;
@@ -73,7 +104,7 @@ function parsePnpmWorkspace(content: string): Registries {
 
 const UV_FILES = ["uv.toml", "pyproject.toml"];
 const FILES: [string, (content: string) => Registries][] = [
-  [".npmrc", parseRc], [".yarnrc", parseRc], [".yarnrc.yml", parseYarnYaml], ["pnpm-workspace.yaml", parsePnpmWorkspace],
+  [".npmrc", parseNpmrc], [".yarnrc", parseYarnrc], [".yarnrc.yml", parseYarnYaml], ["pnpm-workspace.yaml", parsePnpmWorkspace],
 ];
 
 /**
@@ -247,10 +278,13 @@ export class Settings {
   }
 
   /** Why this settings file keeps the scan from knowing what gets installed; undefined when it does not. */
-  async problem(file: string): Promise<string | undefined> {
-    const known = FILES.find(([name]) => name === posix.basename(file));
-    if (!known) return undefined;
-    try { await this.load(join(this.root, posix.dirname(file)), known[0], known[1]); return undefined; } catch (e) {
+  async problem(file: string, requirements: boolean): Promise<string | undefined> {
+    const name = posix.basename(file), folder = join(this.root, posix.dirname(file)), known = FILES.find(([n]) => n === name);
+    if (!known && !requirements) return undefined; // uv.lock does not depend on uv settings
+    try {
+      if (known) await this.load(folder, name, known[1]); else await this.load(folder, name, parseUvSettings);
+      return undefined;
+    } catch (e) {
       return e instanceof LockfileError ? e.message : "registry_settings_unreadable";
     }
   }
