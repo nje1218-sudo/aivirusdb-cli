@@ -171,7 +171,8 @@ checked too, whatever their name, and so are exact versions in `override-depende
 or an include written with a backslash, is reported as not checked.
 
 Installer settings that point to another lockfile or folder, or rewrite package addresses (for example
-`lockfile-dir`, `lockfileFilename`, `--cwd` in `.yarnrc`, `replace-registry-host=always`), are reported as
+`lockfile-dir`, `lockfileFilename`, `--cwd` or `--install.force` in `.yarnrc`, `replace-registry-host=always`, Yarn 1
+Plug'n'Play), are reported as
 `settings_change_what_is_installed` and fail `--strict`. So are
 `.yarnrc` lines that are not a plain key and value, and `--` options there that are not known to be harmless.
 
