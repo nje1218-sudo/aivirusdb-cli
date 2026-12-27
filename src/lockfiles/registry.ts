@@ -34,6 +34,8 @@ function setRegistry(out: Registries, key: string, value: string): void {
   else if (key.startsWith("@") && key.endsWith(":registry")) out.scopes.set(key.slice(0, -9), value);
 }
 
+const CREDENTIAL_KEY = /:(?:_authToken|_auth|_password|username|email|always-auth|certfile|keyfile)$/;
+
 /** `registry=URL` and `@scope:registry=URL`, read like the `ini` package that npm and pnpm use. */
 function parseNpmrc(content: string): Registries {
   const out: Registries = { scopes: new Map() };
@@ -42,22 +44,27 @@ function parseNpmrc(content: string): Registries {
     return quoted ? quoted[2]! : text.split(/[;#]/, 1)[0]!.trim(); // a comment can follow a key, too
   };
   for (const raw of content.split(/[\r\n]+/)) {
-    const line = raw.trim(), cut = line.indexOf("=");
-    if (/^[;#]/.test(line)) continue;
+    const line = raw.trim(), cut = (line + "=").indexOf("=");
+    if (!line || /^[;#]/.test(line)) continue;
     if (line.startsWith("[")) throw movesInstallError(); // a section: the lines below it do not count for npm
-    if (cut < 0) continue;
     const key = plain(line.slice(0, cut));
-    if (/[\\$]/.test(key)) throw movesInstallError(); // written with escapes or variables, it could be any key
-    setRegistry(out, key, plain(line.slice(cut + 1)));
+    if (CREDENTIAL_KEY.test(key)) continue; // often has a variable in it
+    if (!/^[\w@/.:-]+(?:\[\])?$/.test(key)) throw movesInstallError(); // escapes, variables, more quotes: it could be any key
+    setRegistry(out, key, cut < line.length ? plain(line.slice(cut + 1)) : "true");
   }
   return out;
 }
 
 /** Options in the classic .yarnrc that do not change which packages `yarn install` takes. */
-const YARN_OPTIONS = new Set(["add-integrity", "cache-folder", "check-files", "emoji", "exact", "frozen-lockfile", "ignore-engines",
-  "ignore-optional", "ignore-platform", "ignore-scripts", "ignore-workspace-root-check", "link-duplicates", "mutex", "network-concurrency",
-  "network-timeout", "no-bin-links", "no-emoji", "no-progress", "non-interactive", "offline", "prefer-offline", "production", "pure-lockfile",
-  "silent", "skip-integrity-check", "update-checksums", "verbose"]);
+const YARN_OPTIONS = new Set(["add-integrity", "audit", "cache-folder", "check-files", "disable-pnp", "emoji", "enable-pnp", "exact", "force", "frozen-lockfile", "global-folder", "ignore-engines",
+  "ignore-optional", "ignore-platform", "ignore-scripts", "ignore-workspace-root-check", "link-duplicates", "link-folder", "mutex", "network-concurrency",
+  "network-timeout", "no-bin-links", "no-emoji", "no-progress", "non-interactive", "offline", "pnp", "prefer-offline", "prod", "production",
+  "pure-lockfile", "scripts-prepend-node-path", "silent", "skip-integrity-check", "update-checksums", "verbose"]);
+
+/** A string, number or boolean the way Yarn splits them: `1` and `true` end where the next word starts, so `true--x` is two. */
+const YARN_KEY = String.raw`"[^"\\]*"|(?!true|false)[a-zA-Z/.-][^\s:,"\\]*`;
+const YARN_VALUE = String.raw`"(?:[^"\\]|\\\\)*"|(?!true|false)[a-zA-Z/.-][^\s:,"\\]*|true|false|\d+`;
+const YARN_LINE = new RegExp(`^(${YARN_KEY}):? +(${YARN_VALUE})(?: +#.*)?$`);
 
 /** The classic .yarnrc: a key and a value per line. Yarn reads more forms than that; those are reported, not guessed at. */
 function parseYarnrc(content: string): Registries {
@@ -65,12 +72,13 @@ function parseYarnrc(content: string): Registries {
   for (const raw of content.split(/[\r\n]/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const m = /^(?:"([^"\\]*)"|([^\s:,"\\]+)):? +(?:"((?:[^"\\]|\\.)*)"|([^\s",]+))(?: +#.*)?$/.exec(line);
+    const m = YARN_LINE.exec(line);
     if (!m) throw movesInstallError();
-    const key = m[1] ?? m[2]!, value = m[3] ?? m[4]!;
+    const [key, value] = [m[1]!, m[2]!].map(t => t.replace(/^"|"$/g, "")) as [string, string];
     const option = /^--(?:([^.]+)\.)?(.*)$/.exec(key);
     if (!option) setRegistry(out, key, value);
-    else if ((option[1] ?? "install") === "install" && (!YARN_OPTIONS.has(option[2]!) || value.startsWith("-"))) throw movesInstallError();
+    else if (/^(?!install$)[a-z]+$/.test(option[1] ?? "install")) continue; // for another command
+    else if (!YARN_OPTIONS.has(option[2]!) || value.startsWith("-")) throw movesInstallError();
   }
   return out;
 }
