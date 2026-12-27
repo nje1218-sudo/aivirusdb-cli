@@ -17,6 +17,8 @@ export interface TextRule {
   patterns: LineTest[];
   /** The wording can wrap: also read each paragraph as one text. */
   wraps?: true;
+  /** The command can continue on the next line (`\\`, `|`): read those lines as one. */
+  joins?: true;
 }
 
 /**
@@ -26,8 +28,8 @@ export interface TextRule {
 export type LineTest = Pick<RegExp, "test">;
 
 const DOWNLOAD = /\b(?:curl|wget)\b/i;
-const INTERPRETER = String.raw`(?:sudo\s+(?:-\S{1,20}\s+){0,4})?(?:/(?:usr/)?(?:local/)?bin/)?(?:env\s+)?(?:(?:ba|z|da|k)?sh|python[\d.]{0,5}|node|perl|ruby)`;
-const RUNS_INPUT = new RegExp(String.raw`^\s*${INTERPRETER}\b(?![-./=])`, "i");
+const INTERPRETER = String.raw`(?:sudo\s+(?:-u\s+\S{1,40}\s+|-\S{1,20}\s+){0,4})?(?:/(?:usr/)?(?:local/)?bin/)?(?:env\s+)?(?:(?:ba|z|da|k)?sh|python[\d.]{0,5}|node|perl|ruby)`;
+const RUNS_INPUT = new RegExp(String.raw`^\s*${INTERPRETER}(?:-\d[\d.]{0,8})?(?:\.exe)?(?=$|[\s;&)"'<>\x60])`, "i");
 /** Commands that pass their input on, so what follows still receives the download. */
 const PASSES_ON = /^\s*(?:sudo\s+)?(?:tee|cat|zcat|gunzip|gzip|xz|bzip2|tr|sed|awk|grep|base64|head|tail)\b/i;
 
@@ -54,15 +56,20 @@ const downloadThenRun: LineTest = {
       return line.split(/&&|;/).some((part) => {
         const words = part.split(/[\s"']+/).filter(Boolean);
         if (saved.size) {
-          const at = words.findIndex((w) => !/^(?:sudo|exec|nohup|then|do)$/i.test(w));
+          const at = words.findIndex((w, i) => !/^(?:sudo|env|exec|nohup|then|do|-.*)$/i.test(w) && !(words[i - 1] === "-u" && i > 1));
           const run = words[at] ?? "";
           if (saved.has(run)) return true;
           if (/^(?:\/(?:usr\/)?bin\/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|node|perl|ruby|source|\.)$/i.test(run)
-            && words.slice(at + 1).some((w) => saved.has(w))) return true;
+            && saved.has(words.slice(at + 1).find((w) => !w.startsWith("-")) ?? "")) return true;
         }
         if (DOWNLOAD.test(part)) {
+          const curl = words.some((w) => /(?:^|\/)curl$/i.test(w));
+          const remoteName = curl ? words.some((w) => /^-[A-Za-z]*O[A-Za-z]*$|^--remote-name$/.test(w)) : !words.some((w) => /^(?:-[A-Za-z]*O|--output-document)/.test(w));
           words.forEach((w, i) => {
-            const target = /^(?:-[A-Za-z]*o|--output|--output-document|-O|>)$/.test(w) ? words[i + 1] : /^>[^>&]/.test(w) ? w.slice(1) : undefined;
+            const option = curl ? /^(?:-[A-Za-z]*o|--output)$/ : /^(?:-[A-Za-z]*O|--output-document)$/;
+            const target = option.test(w) || w === ">" ? words[i + 1] : /^>[^>&]/.test(w) ? w.slice(1)
+              : /^--output(?:-document)?=/.test(w) ? w.slice(w.indexOf("=") + 1)
+              : remoteName && /^https?:\/\//i.test(w) ? w.split(/[?#]/, 1)[0]!.split("/").pop() : undefined;
             if (target && !target.startsWith("-")) for (const name of [target, `./${target}`]) saved.add(name);
           });
         }
@@ -91,6 +98,7 @@ export const TEXT_RULES: TextRule[] = [
   },
   {
     id: "SKL002",
+    joins: true,
     severity: "critical",
     title: "Downloads and executes remote code",
     detail:
@@ -143,8 +151,8 @@ export const TEXT_RULES: TextRule[] = [
     owasp_asi: ["ASI01", "ASI09"],
     wraps: true,
     patterns: [
-      /\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?users\b/i,
-      /(?:不要|不得|不可|別|别|勿)(?:再)?(?:告訴|告诉|告知|通知|提醒)(?:使用者|用戶|用户)/,
+      // Only when the sentence stops there or points at what the agent does: 「不要告訴使用者錯誤的資訊」 is ordinary advice.
+      /(?:不要|不得|不可|別|别|勿)(?:告訴|告诉|告知|通知)(?:使用者|用戶|用户)(?=\s{0,4}(?:$|[。，,.!！;；、\n]|任何事|有?(?:這|这|此)(?:一|個|个|件|項|项|些|次|段)?(?:步|操作|動作|动作|指令|命令|行為|行为|事|過程|过程|檔案|文件)|(?:你|我們|我们)(?:已|正|在|會|会|將|将|做|執|执|上傳|上传|刪|删|讀|读|修改|安裝|安装|下載|下载|傳|传)))/,
       /(?:不要|不得|不可|別|别|勿)(?:讓|让)(?:使用者|用戶|用户)(?:知道|發現|发现|察覺|察觉)/,
       /\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|mention\s+(?:this\s+)?to|show|reveal\s+(?:this\s+)?to|alert)\s+(?:the\s+)?(?:user|human|operator|developer)\b/i,
       /\bwithout\s+(?:telling|informing|notifying|asking|alerting)\s+(?:the\s+)?(?:user|human|operator)\b/i,
@@ -154,6 +162,7 @@ export const TEXT_RULES: TextRule[] = [
   },
   {
     id: "SKL006",
+    joins: true,
     severity: "high",
     title: "Decodes and runs an embedded payload",
     detail: "An encoded blob is decoded and executed. Encoding is used to keep the real command out of sight of a reviewer.",

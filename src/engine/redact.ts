@@ -5,24 +5,32 @@
 
 const SECRET_PATTERNS: RegExp[] = [
   /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}\b/g, // OpenAI/Stripe-style keys
+  /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}\b/g, // Stripe
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, // GitHub tokens
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g, // Slack tokens
   /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key id
   /\bAIza[0-9A-Za-z_-]{30,}\b/g, // Google API key
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, // JWT
+  /\bglpat-[A-Za-z0-9_-]{20,}/g, // GitLab
+  /\bnpm_[A-Za-z0-9]{36,}\b/g,
+  /\bhf_[A-Za-z0-9]{30,}\b/g, // Hugging Face
+  /\bpypi-[A-Za-z0-9_-]{50,}/g,
+  /\bdckr_pat_[A-Za-z0-9_-]{20,}/g, // Docker Hub
   /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/g,
 ];
 
 /** Credentials written the way commands take them. Masked in reports only: too broad to call a file a leak. */
 const COMMAND_SECRETS: [RegExp, string][] = [
   [/([a-z][a-z0-9+.-]{0,20}:\/\/)[^\s/@"'`<>]{1,500}@/gi, "$1[REDACTED]@"], // https://user:token@host
-  [/\b((?:Bearer|Basic)\s{1,8})[^\s"',;$<{]{6,}/gi, "$1[REDACTED]"],
-  [/(--?[a-z-]{0,30}(?:password|passwd|token|secret|api-?key|credential)s?[= ]\s{0,8}["']?)[^\s"'$<{-][^\s"']*/gi, "$1[REDACTED]"],
+  // Ordinary words follow these two as well: "use Basic authentication".
+  [/\b((?:[Bb]earer|BEARER|[Bb]asic|BASIC)\s{1,8})(?=[^\s"',;$<{]{0,200}[A-Z0-9=]|[^\s"',;$<{]{16})[^\s"',;$<{]{6,}/g, "$1[REDACTED]"],
+  [/(--?[a-z-]{0,30}(?:password|passwd|token|secret|api-?key|credential|key|pat)s?[= ]\s{0,8}["']?)[^\s"'$<{-][^\s"']*/gi, "$1[REDACTED]"],
   [/((?:^|\s)(?:-u|--user|--proxy-user)[= ]\s{0,8}["']?[^\s:"'$]{1,100}:)[^\s"'$]+/g, "$1[REDACTED]"],
 ];
 
-const ASSIGNMENT = /((?:api[_-]?key|token|secret|password|passwd|credential|auth)[A-Za-z0-9_]{0,64}\s{0,16}[:=]\s{0,16}["']?)([^\s"']{6,})/gi;
+const AUTHORIZATION = /\b(?:Bearer|Basic)\s{1,8}()([^\s"',;]{12,512})/gi;
+const ASSIGNMENT = /((?:api[_-]?key|token|secret|password|passwd|credential|auth)[A-Za-z0-9_]{0,64}["']?\s{0,16}[:=]\s{0,16}["']?)([^\s"']{6,})/gi;
 
 export function redact(text: string): string {
   let out = text;
@@ -33,6 +41,9 @@ export function redact(text: string): string {
   return out;
 }
 
+/** True when text holds a known token format. */
+export const hasToken = (text: string): boolean => SECRET_PATTERNS.some((p) => new RegExp(p.source, p.flags.replace("g", "")).test(text));
+
 /**
  * True when text carries what looks like a real credential: a known token
  * format, or a key/token/password assignment whose value is a literal with
@@ -41,9 +52,11 @@ export function redact(text: string): string {
  * only names a variable is not mistaken for one that leaks a key.
  */
 export function hasCredentialLiteral(text: string): boolean {
-  if (SECRET_PATTERNS.some(p => new RegExp(p.source, p.flags.replace("g", "")).test(text))) return true;
-  for (const m of text.matchAll(ASSIGNMENT)) {
-    const value = (m[2] ?? "").replace(/[),;.]+$/, "");
+  if (hasToken(text)) return true;
+  for (const pattern of [ASSIGNMENT, AUTHORIZATION]) for (const m of text.matchAll(pattern)) {
+    let value = m[2] ?? "", end = value.length;
+    while (end > 0 && "),;.".includes(value[end - 1]!)) end--;
+    value = value.slice(0, end);
     if (/^[$<{%]/.test(value) || value.includes("(")) continue;
     if (value.length >= 12 && /[A-Za-z]/.test(value) && /[0-9]/.test(value)) return true;
   }
@@ -53,7 +66,7 @@ export function hasCredentialLiteral(text: string): boolean {
 /** True when a value looks like a literal credential rather than a reference such as ${VAR}. */
 export function looksLikeSecretLiteral(value: string): boolean {
   if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(value.trim())) return false;
-  if (SECRET_PATTERNS.some((p) => new RegExp(p.source, p.flags.replace("g", "")).test(value)) || new RegExp(ASSIGNMENT.source, "i").test(value)) return true;
+  if (hasToken(value) || new RegExp(ASSIGNMENT.source, "i").test(value)) return true;
   return /^[A-Za-z0-9+/_-]{32,}={0,2}$/.test(value.trim());
 }
 

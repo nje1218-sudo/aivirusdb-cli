@@ -95,6 +95,17 @@ export async function readJson(response: Response): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/** At most one answer per package when there are more than asked for: an affected one before any other. */
+function answersFor(asked: PackageRef[], answers: PackageResult[]): PackageResult[] {
+  if (answers.length <= asked.length) return answers;
+  const best = new Map(asked.map(p => [packageKey(p), undefined as PackageResult | undefined]));
+  for (const answer of answers) {
+    const key = packageKey(answer.package), known = best.get(key);
+    if (best.has(key) && (!known || (known.verdict !== "affected" && answer.verdict === "affected"))) best.set(key, answer);
+  }
+  return [...best.values()].filter(p => p !== undefined);
+}
+
 const VERDICTS = new Set(["affected", "not_known_affected", "unknown"]);
 
 async function requestBatch(url: string, packages: PackageRef[], options: LookupOptions): Promise<LookupResult> {
@@ -122,7 +133,7 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   if (!isObject(data) || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
   const { usage, dataset } = data;
   return {
-    packages: data.packages.slice(0, packages.length).map(readResult).filter(p => p !== undefined),
+    packages: answersFor(packages, data.packages.map(readResult).filter(p => p !== undefined)),
     ...(isObject(usage) && Number.isFinite(usage.calls) && Number.isFinite(usage.quota)
       ? { usage: { period: str(usage.period, 20) ?? "", calls: usage.calls as number, quota: usage.quota as number } } : {}),
     ...(isObject(dataset) && Number.isFinite(dataset.records) ? { dataset: { records: dataset.records as number, observed_at: str(dataset.observed_at, 40) ?? null } } : {}),

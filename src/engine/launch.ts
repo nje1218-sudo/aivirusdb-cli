@@ -6,6 +6,8 @@
  * credential and cannot be compared, so it only sets `unidentified`: the caller must be able to say that part of
  * the command was not checked instead of reporting that nothing was found.
  */
+import { hasToken } from "./redact.js";
+
 export interface LaunchedPackage {
   ecosystem: "npm" | "pypi" | "docker";
   name: string;
@@ -20,8 +22,10 @@ export interface Launch {
   packages: LaunchedPackage[];
   /** A package launcher or installer is used, but at least one package it takes could not be named. */
   unidentified: boolean;
-  /** The command is code written inline (`bash -c`, `python -c`, `node -e`). */
+  /** The command is code written inline (`bash -c`, `python -c`, `node -e`). A shell that only starts one launcher is not. */
   inline: boolean;
+  /** Something that is not a package from a registry runs too: a program, script or file on the machine. */
+  local: boolean;
 }
 
 type Family = "npm" | "pypi";
@@ -34,6 +38,9 @@ const VERSION_TEXT = /^[0-9A-Za-z.+_^~<>=!|*, -]+$/;
 const NPM_EXACT = /^[=v\s]*\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/;
 const PYPI_EXACT = /^v?(?:\d+!)?\d+(?:\.\d+)*(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview|post|rev|r|dev)[-_.]?\d*){0,3}(?:-\d+)?(?:\+[a-z0-9._-]+)?$/i;
 const LOCAL = /^(?:\.{1,2}(?:[\\/]|$)|[\\/~]|file:|link:|[a-z]:[\\/])/i;
+
+/** A package file next to the project: `server.tgz`, `tool-1.0-py3-none-any.whl`. */
+const ARCHIVE = /^[^@:]{1,300}\.(?:whl|tgz|tar|tar\.gz|zip)$/i;
 
 const words = (text: string) => new Set(text.split(/\s+/));
 const SHELLS = words("sh bash zsh dash ksh fish ash");
@@ -48,6 +55,13 @@ const INTERPRETERS: Array<[RegExp, RegExp, Set<string>]> = [
 /** Commands worth looking for behind a wrapper such as `sudo`, `dotenv --` or `wsl`. */
 const NESTED = new Set([...SHELLS, ...POWERSHELLS, ...words("cmd env npx bunx pnpx uvx pipx npm pnpm yarn bun uv pip pip3 docker podman nerdctl corepack deno dnx")]);
 
+/** Programs that only start another command. */
+const WRAPPERS = words("sudo doas exec nohup nice ionice timeout time stdbuf command eval call start winpty cross-env dotenv wsl xvfb-run");
+/** Shell words that start nothing. */
+const BUILTINS = words("cd pushd popd echo printf true false : sleep mkdir export set setlocal declare umask ulimit title chcp exit wait trap test [ then do done fi else if");
+/** Launchers whose whole command line this engine reads. */
+const DIRECT = words("npx bunx pnpx uvx");
+
 /** npm options that take no value (npm 10 `definitions`, plus the switches npx adds). npm reads any other option as `--name value`. */
 const NPM_SWITCHES = words(`all allow-same-version audit bin-links browser color commit-hooks description dev diff-ignore-all-space
   diff-name-only diff-no-prefix diff-text dry-run engine-strict expect-results force foreground-scripts format-package-lock fund
@@ -57,32 +71,73 @@ const NPM_SWITCHES = words(`all allow-same-version audit bin-links browser color
   save-peer save-prod shrinkwrap sign-git-commit sign-git-tag strict-peer-deps strict-ssl timing unicode update-notifier usage version
   versions workspaces workspaces-update yes always-spawn ignore-existing shell-auto-fallback no-install quiet q help h v d dd ddd s silent
   verbose desc local n no porcelain readonly iwr a f g l S B D E O P y ws`);
-const BUN_VALUES = words("-p --package --registry --cwd -c --config --backend --cache-dir --omit --filter");
-const PNPM_VALUES = words("--package --allow-build --dir -C --filter -F --reporter --registry --store-dir --loglevel --config --userconfig --globalconfig");
-const YARN_VALUES = words("-p --package --cwd --registry --cache-folder --use-yarnrc");
+/** npm 10 options that take a value. npm reads an option it does not know as a switch, so the next word is the package. */
+const NPM_VALUES = words(`_auth access also audit-level auth-type before ca cache cache-max cache-min cafile call cert cidr cpu depth diff
+  diff-dst-prefix diff-src-prefix diff-unified editor enjoy-by expect-result-count fetch-retries fetch-retry-factor fetch-retry-maxtimeout
+  fetch-retry-mintimeout fetch-timeout git globalconfig heading https-proxy include init-author-email init-author-name init-author-url
+  init-license init-module init-version init.author.email init.author.name init.author.url init.license init.module init.version
+  install-strategy key libc local-address location lockfile-version loglevel logs-dir logs-max maxsockets message node-arg node-options
+  noproxy npm omit only os otp package pack-destination prefix preid provenance-file proxy reg registry replace-registry-host save-prefix
+  sbom-format sbom-type scope script-shell searchexclude searchlimit searchopts searchstaleness shell tag tag-version-prefix umask
+  user-agent userconfig viewer which workspace p c m C w L`);
+/** npm subcommands that name no package to fetch. npm also accepts shortened names, so any other word is not ignored. */
+const NPM_OTHER = words(`access adduser add-user login logout audit bugs issues cache ci clean-install ic install-clean isntall-clean cit
+  install-ci-test clean-install-test sit completion config c set get dedupe ddp find-dupes deprecate diff dist-tag dist-tags docs home doctor edit
+  explain why explore fund help hlep help-search hook org ogr outdated owner author pack ping pkg prefix profile prune publish query
+  rebuild rb repo restart root run-script run rum urn start stop test tst t sbom search find s se show view info v shrinkwrap star
+  stars unstar team token uninstall unlink remove rm r un unpublish verison version whoami ls list la ll bin`);
+/** npm settings that change which program runs a package. */
+const NPM_SHELL_SETTINGS = ["script-shell", "shell", "node-options"];
+/** npm subcommands that fetch the packages they name, with the spellings npm accepts. */
+const NPM_INSTALLS = words("install i add in ins inst insta instal isnt isnta isntal isntall install-test it link ln update up upgrade udpate");
+const BUN_VALUES = words(`-p --package --registry --cwd -c --config --backend --cache-dir --omit --filter --cafile --ca --minimum-release-age --network-concurrency --concurrent-scripts --linker --env-file --cpu --os --shell -r --preload
+  --elide-lines -F --watch-kill-signal --require --import --cpu-prof-name --cpu-prof-dir --cpu-prof-interval --heap-prof-name --heap-prof-dir
+  --heap-prof-interval --install --port --conditions --fetch-preconnect --max-http-header-size --dns-result-order --redirect-warnings
+  --disable-warning --title --unhandled-rejections --console-depth --user-agent --cron-title --cron-period --main-fields --extension-order
+  --tsconfig-override -d --define --drop --feature -l --loader --jsx-factory --jsx-fragment --jsx-import-source --jsx-runtime
+  --minimum-release-age-excludes --libc`);
+const PNPM_VALUES = words("--prefix --package --allow-build --dir -C --filter -F --reporter --registry --store-dir --loglevel --config --userconfig --globalconfig");
+const YARN_VALUES = words("--prefix --mutex --modules-folder --preferred-cache-folder --network-timeout --network-concurrency --proxy --https-proxy -p --package --cwd --registry --cache-folder --use-yarnrc");
 const UV_VALUES = words(`--from -w --with --with-editable --with-requirements -c --constraints --constraint -b --build-constraints --overrides
   --override --env-file --python-platform --torch-backend --index --default-index -i --index-url --extra-index-url -f --find-links
   --index-strategy --keyring-provider -P --upgrade-package --upgrade-group --resolution --prerelease --fork-strategy --exclude-newer
   --exclude-newer-package --no-sources-package --reinstall-package --link-mode -C --config-setting --config-settings-package
   --no-build-isolation-package --no-build-package --no-binary-package --cache-dir --refresh-package -p --python --color
-  --allow-insecure-host --directory --project --config-file --extra --group --no-editable-package --no-extra --no-group --only-group
-  --package -r --requirement --requirements -e --editable -t --target --prefix --only-binary --no-binary --python-version`);
-const PIP_VALUES = words(`-r --requirement -c --constraint -e --editable -t --target --platform --python-version --implementation --abi --root
+  --allow-insecure-host --directory --project --config-file --python-preference --python-fetch --extra --group --no-editable-package --no-extra --no-group --only-group
+  --package -r --requirement --requirements -e --editable -t --target --prefix --only-binary --no-binary --python-version --bounds --branch --excludes --marker --no-install-package --rev --tag`);
+const PIP_VALUES = words(`--group -r --requirement -c --constraint -e --editable -t --target --platform --python-version --implementation --abi --root
   --prefix --src --upgrade-strategy -C --config-settings --global-option --no-binary --only-binary --progress-bar --root-user-action
   --report -i --index-url --extra-index-url -f --find-links --python --log --keyring-provider --proxy --retries --timeout
   --exists-action --trusted-host --cert --client-cert --cache-dir --use-feature --use-deprecated`);
+/** Options without a value in uv, pip, pipx, Bun, pnpm and Yarn. */
+const SWITCHES = words(`--isolated --lfs --version --upgrade --reinstall --compile-bytecode --refresh --managed-python --quiet --verbose
+  --system-certs --native-tls --offline --help --show-resolution --module --script --gui-script --frozen --locked --active --exact --all-extras
+  --all-groups --all-packages --only-dev --dev --system --break-system-packages --strict --require-hashes --user --pre --force-reinstall
+  --force --ignore-installed --ignore-requires-python --use-pep517 --compile --require-virtualenv --isolated --disable-pip-version-check
+  --prefer-binary --dry-run --check-build-dependencies --debug --include-deps --global --pypackages --system-site-packages --editable
+  --bun --silent --yes --production --frozen-lockfile --ignore-scripts --trust --smol --optional --peer --save --save-dev --save-exact
+  --save-prod --save-optional --save-peer --shell-mode --workspace-root --recursive --prefer-offline --prefer-frozen-lockfile --lockfile-only
+  --aggregate-output --stream --color --json --cached --tilde --caret --interactive --prefer-dev --exact --raw --hot --watch --workspace --preview --inexact
+  --fetch-missing-python --if-present --non-interactive --inspect --inspect-wait --inspect-brk --revision --workspaces --parallel --sequential
+  --check --cpu-prof --cpu-prof-md --heap-prof --heap-prof-md --prefer-latest --expose-gc --throw-deprecation --trace-warnings
+  --trace-deprecation --pending-deprecation --zero-fill-buffers --use-system-ca --use-openssl-ca --use-bundled-ca --preserve-symlinks
+  --preserve-symlinks-main --analyze --only-missing --yarn --save-text-lockfile --pure-lockfile --flat --har --prod`);
 const PIPX_VALUES = words("--spec --python --pip-args --index-url -i --with --backend --suffix --preinstall");
 /** `docker run` options that take no value; every other one does. */
 const DOCKER_SWITCHES = words("--detach --help --init --interactive --no-healthcheck --oom-kill-disable --privileged --publish-all --quiet --read-only --rm --sig-proxy --tty --use-api-socket --no-hosts --replace --tls-verify --rmi --env-host");
 const DOCKER_SHORT_SWITCHES = "ditPq";
 
 const PUBLIC_REGISTRY = /^(?:https:\/\/registry\.npmjs\.org|https:\/\/registry\.yarnpkg\.com|https:\/\/pypi\.org\/simple|https:\/\/pypi\.python\.org\/simple)\/*$/i;
-const REGISTRY_OPTION = /^-*(?:.*:)?(?:registry|reg|userconfig|globalconfig|index|default-index|index-url|extra-index-url|find-links|config-file)$/i;
+const REGISTRY_OPTION = /^-*(?:config\.)?(?:reg(?:i[a-z]{0,6})?|userc[a-z]{0,6}|globalc[a-z]{0,6}|index|default-index|index-url|extra-index-url|find-links|config-file)$/i;
+/** The npm options among them. npm accepts a shortened name, such as `--regi`. */
+const NPM_REGISTRY = /^-*(?:config\.)?(?:reg(?:i[a-z]{0,6})?|userc[a-z]{0,6}|globalc[a-z]{0,6})$/i;
 const REGISTRY_ENV: Record<Family, RegExp> = {
   npm: /^(?:npm|pnpm|yarn|bun)_.*(?:registry|userconfig|globalconfig)/i,
   pypi: /^(?:uv|pip)_.*(?:index(?!_strategy)|find_links|config_file)/i,
 };
-const REGISTRY_FILE = /\.npmrc|\.yarnrc|bunfig\.toml|pip\.(?:conf|ini)|uv\.toml|config\s+set\s+\S*registry/i;
+const REGISTRY_FILE = /\.npmrc|\.yarnrc|bunfig\.toml|pip\.(?:conf|ini)|uv\.toml|(?:config|npm)\s+set\s+\S*registry(?!["']?[=\s]["']?https:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?(?:["'\s;&|]|$))/i;
+/** Any word about registries. For scripts only, where a setting can be made in too many ways to read each one. */
+const REGISTRY_WORD = /registry|npmrc|yarnrc|(?:user|global)config|index[-_]?url|(?:extra|default)[-_]index|--index\b|find[-_]links|UV_[A-Z_]{0,30}INDEX|PIP_/i;
 /** Text that calls a launcher, wherever it is. If no package was found in it, the command was not fully read. */
 const LAUNCHER_TEXT = /\b(?:npx|bunx|pnpx|uvx|dnx|dlx|pipx\s+(?:run|install)|npm\s+(?:exec|x|i|install)|bun\s+x|uv\s+tool\s+run|pip3?\s+install|docker\s+run)\b/i;
 
@@ -122,12 +177,35 @@ export function splitCommands(script: string, backslashEscapes = true): string[]
 }
 
 interface Context {
-  launch: Launch; env: Map<string, string>;
+  launch: Launch;
+  /** The settings, by name, that send packages to another registry; npm can set one for a single scope. */
+  registries: Record<Family | "scopes", Set<string>>;
+  /** npm settings from the environment that name or change what `npx` runs. */
+  npm: Map<string, string>;
   /** The command names a file or a setting that can point to another registry. */
   registryFile: boolean;
-  /** A package is started from files on the machine. */
+  /** The command a package runner starts: a program that can start another package itself (`npx pnpm dlx pkg`). */
+  started?: string[];
+  /** A package is started from files on the machine, so finding none to look up is expected. */
   local: boolean;
 }
+
+/** Take in one environment setting. */
+function setEnv(ctx: Context, key: string, raw: string): void {
+  if (key.length > 200) return;
+  const value = raw.trim(), { npm, pypi, scopes } = ctx.registries;
+  const scope = /(@[^:/]+):registry$/i.exec(key);
+  const [found, name] = scope ? [scopes, scope[1]!.toLowerCase()] : REGISTRY_ENV.npm.test(key) ? [npm, key] : [pypi, key];
+  if (scope || found === npm || REGISTRY_ENV.pypi.test(key)) {
+    if (value && !PUBLIC_REGISTRY.test(value)) found.add(name); else found.delete(name);
+  }
+  const setting = /^npm_config_(.+)$/i.exec(key)?.[1]!.replace(/(?!^)_/g, "-").toLowerCase();
+  if (setting === "package" || setting === "call" || (setting && NPM_SHELL_SETTINGS.includes(setting))) ctx.npm.set(setting, value);
+}
+
+/** Whether the settings of this command take the package from another registry. */
+const elsewhere = (ctx: Context, family: Family, name: string): boolean => ctx.registryFile || ctx.registries[family].size > 0
+  || (family === "npm" && ctx.registries.scopes.has(name.split("/")[0]!.toLowerCase()));
 
 function add(ctx: Context, found: LaunchedPackage): void {
   if (ctx.launch.packages.length >= MAX_PACKAGES) ctx.launch.unidentified = true;
@@ -137,15 +215,13 @@ function add(ctx: Context, found: LaunchedPackage): void {
 /** A package from a spec; `other` when an option of the same command names another registry. */
 function addSpec(ctx: Context, family: Family, raw: string, other: boolean): void {
   const spec = raw.trim();
-  if (LOCAL.test(spec)) { ctx.local = true; return; } // files on the machine, not a package to look up
-  if (spec.length > MAX_SPEC || ctx.launch.packages.length >= MAX_PACKAGES) { ctx.launch.unidentified = true; return; }
+  if (LOCAL.test(spec) || ARCHIVE.test(spec)) { ctx.local = ctx.launch.local = true; return; } // files on the machine, not a package to look up
+  if (hasToken(spec) || spec.length > MAX_SPEC || ctx.launch.packages.length >= MAX_PACKAGES) { ctx.launch.unidentified = true; return; }
   const parsed = family === "npm" ? npmSpec(spec) : pypiSpec(spec);
   if (!parsed) { ctx.launch.unidentified = true; return; }
   const { name, version, pinned, unreadable } = parsed;
   if (unreadable) ctx.launch.unidentified = true;
-  const elsewhere = other || ctx.registryFile
-    || [...ctx.env].some(([key, value]) => REGISTRY_ENV[family].test(key) && value.trim() !== "" && !PUBLIC_REGISTRY.test(value.trim()));
-  add(ctx, { ecosystem: family, name, ...(version ? { version } : {}), pinned, ...(elsewhere ? { other_registry: true as const } : {}) });
+  add(ctx, { ecosystem: family, name, ...(version ? { version } : {}), pinned, ...(other || elsewhere(ctx, family, name) ? { other_registry: true as const } : {}) });
 }
 
 interface Spec { name: string; version?: string; pinned: boolean; unreadable?: boolean }
@@ -192,6 +268,7 @@ function pypiSpec(input: string): Spec | null {
 }
 
 function image(ctx: Context, raw: string): void {
+  if (hasToken(raw)) { ctx.launch.unidentified = true; return; }
   const [ref = "", digest] = raw.split("@"), colon = ref.lastIndexOf(":"), tagged = colon > ref.lastIndexOf("/");
   const name = tagged ? ref.slice(0, colon) : ref, tag = tagged ? ref.slice(colon + 1) : undefined;
   if (name.length > MAX_NAME || !IMAGE.test(name) || (tag !== undefined && !/^\w[\w.-]{0,127}$/.test(tag))
@@ -216,35 +293,87 @@ function walk(args: string[], from: number, takesValue: (flag: string, next: str
   }
   return i;
 }
-const inSet = (values: Set<string>) => (flag: string) => values.has(flag);
-const npmTakesValue = (flag: string, next: string | undefined) => {
+/** With `ctx`, an option in neither list that may or may not take the next word leaves the package uncertain. */
+const inSet = (values: Set<string>, ctx?: Context) => (flag: string, next?: string) => {
+  if (values.has(flag)) return true;
+  if (ctx && next !== undefined && !next.startsWith("-") && flag.startsWith("--") && !SWITCHES.has(flag) && !flag.startsWith("--no-")) ctx.launch.unidentified = true;
+  return false;
+};
+/** `-p` is `--package` for npx only; for npm itself it is `--parseable`. */
+const isNpmSwitch = (key: string, npx: boolean) => NPM_SWITCHES.has(key) || /^no-/.test(key) || (key === "p" && !npx);
+/** `--yes=pkg`: npm takes a value a switch cannot have as the first plain argument. */
+const misplaced = (flag: string, value: string | undefined, npx = false) =>
+  value !== undefined && flag.length <= 200 && flag !== "--browser" && isNpmSwitch(flag.replace(/^-+/, ""), npx) && !/^(?:true|false|null|always|)$/.test(value);
+/**
+ * `--name=value` that npm may read in another way than it looks: it accepts shortened names (`--ye=pkg`) and grouped
+ * letters (`-yq=pkg`), and gives a value that does not fit an option back as a plain argument. Before the package,
+ * where that decides which package runs, only an exactly known name with a value it can have is certain.
+ */
+const unclear = (flag: string, value: string | undefined, beforePackage: boolean): boolean => {
+  if (value === undefined) return false;
+  const key = flag.replace(/^-+/, "");
+  if (NPM_VALUES.has(key) || NPM_REGISTRY.test(flag) || /^@[^:/]+:registry$|^\/\//.test(key)) return false;
+  if (isNpmSwitch(key, false)) return misplaced(flag, value);
+  return beforePackage || !/^--[a-z-]{2,40}$/.test(flag) || [NPM_SWITCHES, NPM_VALUES].some((names) => [...names].some((name) => name.startsWith(key)));
+};
+const npmTakesValue = (ctx: Context, npx = false) => (flag: string, next: string | undefined) => {
   const key = flag.replace(/^-+/, "");
   if (next === undefined) return false; // also: npm has no attached short values (`-ppkg`)
-  return !NPM_SWITCHES.has(key) && !/^no-/.test(key) && (["p", "package", "c", "call"].includes(key) || !next.startsWith("-"));
+  if (npx && key === "n") return true; // an option of the old npx, dropped with its value
+  if (isNpmSwitch(key, npx)) return false;
+  if (NPM_VALUES.has(key)) {
+    if (["p", "package", "c", "call"].includes(key) || !next.startsWith("-")) return true;
+    if (next.includes("=")) ctx.launch.unidentified = true; // `--cache --yes=pkg`: which option gets the value depends on the option
+    return false;
+  }
+  // `-yq` is `-y -q`. Anything else can be a shortened name (`--packag`) or a switch followed by the package.
+  if (!/^-[A-Za-z]{2,}$/.test(flag) || ![...key].every((c) => NPM_SWITCHES.has(c))) {
+    ctx.launch.unidentified = true;
+    if (/^--cal|^-[A-Za-z]*c/.test(flag)) ctx.launch.inline = true; // `--cal`, `-yc`: a command written in the config
+  }
+  return false;
 };
 /** True when an option points to another registry, or to a file that can. */
 const otherRegistry = (flag: string, value: string | undefined) =>
   !!value && flag.length <= 200 && (REGISTRY_OPTION.test(flag) || flag === "-i" || flag === "-f") && !PUBLIC_REGISTRY.test(value.trim());
 
+/** `--@scope:registry=…` counts for that scope only. */
+const scopedRegistry = (ctx: Context, flag: string, value: string | undefined) => {
+  const scope = flag.length <= 200 ? /^-*(?:config\.)?(@[^:/]+:registry)$/i.exec(flag) : null;
+  if (scope && value) setEnv(ctx, scope[1]!, value);
+  return !!scope;
+};
+
 /** `npx`-style: the packages are the `--package` values, or else the first plain argument. Returns where the started command's own arguments begin. */
-function runner(ctx: Context, args: string[], from: number, takesValue: (flag: string, next: string | undefined) => boolean, depth: number, npmExec = false): number {
-  const specs: string[] = [];
-  let other = false, script: string | undefined;
+function runner(ctx: Context, args: string[], from: number, takesValue: (flag: string, next: string | undefined) => boolean, depth: number, tool: "npx" | "npm" | "pnpm" | "bun" | "yarn"): number {
+  const specs: string[] = [], hoisted: string[] = [], npm = tool === "npx" || tool === "npm";
+  let other = false, beforePackage = true, script: string | undefined;
   const see = (flag: string, value: string | undefined) => {
-    if (flag === "-p" || flag === "--package") { if (value) specs.push(value); else ctx.launch.unidentified = true; }
-    else if ((flag === "-c" || flag === "--call") && value !== undefined) script = value;
-    else if (/registry$|config$|^--reg$/i.test(flag) && otherRegistry(flag, value)) other = true;
+    if (npm && unclear(flag, value, beforePackage)) ctx.launch.unidentified = true;
+    if (npm && misplaced(flag, value, tool === "npx")) hoisted.push(value!);
+    else if (tool === "pnpm" && flag === "--shell-mode") ctx.launch.inline = true;
+    else if ((flag === "-p" && tool !== "npm") || (flag === "--p" && tool === "npx") || flag === "--package") { if (value) specs.push(value); else ctx.launch.unidentified = true; }
+    else if ((flag === "-c" || flag === "--call" || (npm && flag === "--c")) && value !== undefined) script = value;
+    else if (!scopedRegistry(ctx, flag, value) && NPM_REGISTRY.test(flag) && otherRegistry(flag, value)) other = true;
   };
-  const at = walk(args, from, takesValue, see), first = args[at];
-  if (npmExec && first !== undefined && args[at - 1] !== "--") {
+  const at = walk(args, from, takesValue, see), first = hoisted[0] ?? args[at];
+  beforePackage = false;
+  if (tool === "npm" && args[at] !== undefined && args[at - 1] !== "--") {
     // npm still reads options after the package name, up to `--`.
     const end = args.indexOf("--", at), more = args.slice(at + 1, end < 0 ? undefined : end);
     for (let i = 0; i < more.length; i++) i = walk(more, i, takesValue, see);
   }
+  if (tool !== "bun") {
+    // npm takes these from the environment when the command line does not set them.
+    if (!specs.length) for (const spec of (ctx.npm.get("package") ?? "").split("\n")) if (spec.trim()) specs.push(spec);
+    script ??= ctx.npm.get("call") || undefined;
+    if (NPM_SHELL_SETTINGS.some((key) => ctx.npm.get(key))) ctx.launch.unidentified = true;
+  }
   if (specs.length) for (const spec of specs) addSpec(ctx, "npm", spec, other);
   else if (first !== undefined) addSpec(ctx, "npm", first, other);
   else if (script === undefined && from < args.length) ctx.launch.unidentified = true;
-  if (script !== undefined) scriptCommands(ctx, script, depth + 1);
+  if (script !== undefined) { ctx.launch.inline = true; scriptCommands(ctx, script, depth + 1); }
+  ctx.started = first === args[at] ? args.slice(at) : [first!, ...args.slice(at)];
   return at + 1;
 }
 
@@ -253,6 +382,9 @@ function installs(ctx: Context, family: Family, args: string[], from: number, ta
   const specs: string[] = [];
   let other = false;
   const see = (flag: string, value: string | undefined) => {
+    if (family === "npm" && scopedRegistry(ctx, flag, value)) return;
+    if (family === "npm" && unclear(flag, value, false)) ctx.launch.unidentified = true;
+    if (family === "npm" && misplaced(flag, value)) { specs.push(value!); return; }
     if (family === "pypi" && ["-r", "--requirement", "--requirements"].includes(flag)) ctx.launch.unidentified = true;
     else if (family === "pypi" && ["-e", "--editable"].includes(flag)) { if (value) specs.push(value); }
     else if (family === "pypi" ? otherRegistry(flag, value) : flag !== "-f" && flag !== "-i" && otherRegistry(flag, value)) other = true;
@@ -264,12 +396,23 @@ function installs(ctx: Context, family: Family, args: string[], from: number, ta
   for (const spec of specs) addSpec(ctx, family, spec, other);
 }
 
+/** `a[x,y],b` is two packages. */
+function splitList(list: string): string[] {
+  const out = [""];
+  let inside = false;
+  for (const ch of list) {
+    if (ch === "[") inside = true; else if (ch === "]") inside = false;
+    if (ch === "," && !inside) out.push(""); else out[out.length - 1] += ch;
+  }
+  return out.filter((s) => s.trim());
+}
+
 function uvRunner(ctx: Context, args: string[], from: number, packageFirst: boolean): number {
   const specs: string[] = [], extra: string[] = [];
   let other = false;
-  const at = walk(args, from, inSet(UV_VALUES), (flag, value) => {
+  const at = walk(args, from, inSet(UV_VALUES, ctx), (flag, value) => {
     if (flag === "--from") { if (value) specs.push(value); }
-    else if (flag === "-w" || flag === "--with") extra.push(...(value ?? "").split(/,(?![^[]*\])/).filter((s) => s.trim()));
+    else if (flag === "-w" || flag === "--with") for (const s of splitList(value ?? "")) extra.push(s);
     else if (flag === "--with-editable") { if (value) extra.push(value); }
     else if (flag === "--with-requirements") ctx.launch.unidentified = true;
     else if (otherRegistry(flag, value)) other = true;
@@ -279,37 +422,46 @@ function uvRunner(ctx: Context, args: string[], from: number, packageFirst: bool
     if (first !== undefined) specs.push(first); else if (from < args.length) ctx.launch.unidentified = true;
   }
   for (const spec of [...specs, ...extra]) addSpec(ctx, "pypi", spec, other);
+  ctx.started = args.slice(at);
   return first === undefined ? at : packageFirst ? at + 1 : at;
 }
 
 function uv(ctx: Context, args: string[]): number {
   let other = false;
-  const at = walk(args, 0, inSet(UV_VALUES), (flag, value) => { other ||= otherRegistry(flag, value); });
+  const at = walk(args, 0, inSet(UV_VALUES, ctx), (flag, value) => { other ||= otherRegistry(flag, value); });
   const sub = args[at], next = args[at + 1];
   // Options before the subcommand count for it too.
-  if (other) ctx.env.set("UV_INDEX", "option");
+  if (other) setEnv(ctx, "UV_INDEX", "option");
   if (sub === "tool" && (next === "run" || next === "install")) return uvRunner(ctx, args, at + 2, true);
-  if (sub === "run") return uvRunner(ctx, args, at + 1, false);
-  if (sub === "add") { installs(ctx, "pypi", args, at + 1, inSet(UV_VALUES)); return args.length; }
-  if (sub === "pip" && next === "install") { installs(ctx, "pypi", args, at + 2, inSet(UV_VALUES)); return args.length; }
+  if (sub === "run") {
+    const program = uvRunner(ctx, args, at + 1, false);
+    if (!NESTED.has(programName(args[program] ?? ""))) ctx.launch.local = true;
+    return program;
+  }
+  if (sub === "add") { installs(ctx, "pypi", args, at + 1, inSet(UV_VALUES, ctx)); return args.length; }
+  if (sub === "pip" && next === "install") { installs(ctx, "pypi", args, at + 2, inSet(UV_VALUES, ctx)); return args.length; }
   return at + 1;
 }
 
 function pipx(ctx: Context, args: string[]): number {
-  const start = walk(args, 0, inSet(PIPX_VALUES), () => {});
+  const start = walk(args, 0, inSet(PIPX_VALUES, ctx), () => {});
   const sub = args[start];
   if (sub !== "run" && sub !== "install" && sub !== "inject") return start + 1;
   const specs: string[] = [];
   let other = false;
-  const at = walk(args, start + 1, inSet(PIPX_VALUES), (flag, value) => {
+  const at = walk(args, start + 1, inSet(PIPX_VALUES, ctx), (flag, value) => {
     if (flag === "--spec" || flag === "--with" || flag === "--preinstall") { if (value) specs.push(value); }
     else if (flag === "--pip-args") other ||= /index|find-links|(?:^|\s)-[if]/.test(value ?? "");
     else other ||= otherRegistry(flag, value);
   });
   const first = args[at], named = args.slice(start + 1, at).some((a) => a === "--spec" || a.startsWith("--spec="));
-  if (first !== undefined && !named) specs.push(first, ...(sub === "run" ? [] : args.slice(at + 1).filter((a) => !a.startsWith("-"))));
+  if (first !== undefined && !named) {
+    specs.push(first);
+    if (sub !== "run") for (const a of args.slice(at + 1)) if (!a.startsWith("-")) specs.push(a);
+  }
   if (!specs.length && start + 1 < args.length) ctx.launch.unidentified = true;
   for (const spec of specs) addSpec(ctx, "pypi", spec, other);
+  if (sub === "run") ctx.started = args.slice(at);
   return at + 1;
 }
 
@@ -328,13 +480,14 @@ function docker(ctx: Context, args: string[]): number {
 }
 
 function scriptCommands(ctx: Context, script: string, depth: number, backslashEscapes = true): void {
+  if (REGISTRY_WORD.test(script.replace(/(?:[\w@:.-]{1,60}[=\s]["']?)?https:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?(?=["'\s;&|]|$)/gi, ""))) ctx.registryFile = true;
   for (const tokens of splitCommands(script, backslashEscapes)) command(ctx, tokens, depth);
 }
 
 /** Read one command (program and arguments) and whatever command it wraps. */
 function command(ctx: Context, tokens: string[], depth: number): void {
   let i = 0;
-  while (i < tokens.length && /^[A-Za-z_][\w@:/.-]*=/.test(tokens[i]!)) { const eq = tokens[i]!.indexOf("="); ctx.env.set(tokens[i]!.slice(0, eq), tokens[i]!.slice(eq + 1)); i++; }
+  while (i < tokens.length && ASSIGNS.test(tokens[i]!)) { const eq = tokens[i]!.indexOf("="); setEnv(ctx, tokens[i]!.slice(0, eq), tokens[i]!.slice(eq + 1)); i++; }
   if (i >= tokens.length) return;
   if (depth > MAX_DEPTH) { ctx.launch.unidentified = true; return; }
   let base = programName(tokens[i]!), args = tokens.slice(i + 1);
@@ -345,6 +498,8 @@ function command(ctx: Context, tokens: string[], depth: number): void {
     const module = args.indexOf("-m");
     if (module >= 0 && args.slice(0, module).every((a) => a.startsWith("-")) && /^(?:pip|uv|pipx)$/.test(args[module + 1] ?? "")) { base = args[module + 1]!; args = args.slice(module + 2); }
   }
+  // `export A=1`, `set A=1 && …` in cmd: a setting for the commands after it.
+  if (/^(?:export|set|declare)$/.test(base)) for (const arg of args) { const eq = arg.indexOf("="); if (eq > 0) setEnv(ctx, arg.slice(0, eq), arg.slice(eq + 1)); }
   let rest = 0;
 
   if (SHELLS.has(base)) {
@@ -354,16 +509,24 @@ function command(ctx: Context, tokens: string[], depth: number): void {
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(args[j]!) || args[j] === "--command") inline = true;
       if (values.has(args[j]!)) j++;
     }
-    if (inline) { ctx.launch.inline = true; scriptCommands(ctx, args[j] ?? "", depth + 1); return; }
+    if (inline) {
+      const script = args[j] ?? "";
+      if (/[`$&|;<>()\n]/.test(script) || !onlyLauncher(splitCommands(script))) ctx.launch.inline = true;
+      scriptCommands(ctx, script, depth + 1);
+      return;
+    }
     rest = j;
+    ctx.launch.local = true;
   } else if (base === "cmd") {
     const at = args.findIndex((a) => /^\/{1,2}[ckr]/i.test(a)); // Git Bash writes `//c`
     if (at >= 0) {
-      ctx.launch.inline = true;
       const line = [args[at]!.replace(/^\/+./, ""), ...args.slice(at + 1)].filter(Boolean);
       // One argument is a command line; several are already its words, some of which may hold spaces.
-      if (line.length === 1) scriptCommands(ctx, line[0]!, depth + 1, false);
-      else for (const part of splitWords(line, /^(?:&&?|\|\|?)$/)) command(ctx, part, depth + 1);
+      const one = line.length === 1;
+      const parts = one ? splitCommands(line[0]!, false)
+        : splitWords(line.flatMap((w) => (/\s/.test(w) ? [w] : w.split(/(&&?|\|\|?)/).filter(Boolean))), /^(?:&&?|\|\|?)$/);
+      if (!onlyLauncher(parts)) ctx.launch.inline = true;
+      if (one) scriptCommands(ctx, line[0]!, depth + 1, false); else for (const part of parts) command(ctx, part, depth + 1);
       return;
     }
   } else if (POWERSHELLS.has(base)) {
@@ -384,51 +547,82 @@ function command(ctx: Context, tokens: string[], depth: number): void {
     }
     command(ctx, args.slice(j), depth + 1);
     return;
-  } else if (base === "npx" || base === "pnpx") rest = runner(ctx, args, 0, base === "npx" ? npmTakesValue : inSet(PNPM_VALUES), depth);
-  else if (base === "bunx") rest = runner(ctx, args, 0, inSet(BUN_VALUES), depth);
+  } else if (base === "npx" || base === "pnpx") rest = runner(ctx, args, 0, base === "npx" ? npmTakesValue(ctx, true) : inSet(PNPM_VALUES, ctx), depth, base === "npx" ? "npx" : "pnpm");
+  else if (base === "bunx") rest = runner(ctx, args, 0, inSet(BUN_VALUES, ctx), depth, "bun");
   else if (base === "npm") {
-    const at = walk(args, 0, npmTakesValue, (flag, value) => { if (/registry$|config$|^--reg$/i.test(flag) && otherRegistry(flag, value)) ctx.env.set("npm_config_registry", "option"); });
+    const at = walk(args, 0, npmTakesValue(ctx), (flag, value) => { if (unclear(flag, value, true)) ctx.launch.unidentified = true; if (!scopedRegistry(ctx, flag, value) && NPM_REGISTRY.test(flag) && otherRegistry(flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
     const sub = args[at] ?? "";
-    if (["exec", "x"].includes(sub)) rest = runner(ctx, [...args.slice(0, at), ...args.slice(at + 1)], 0, npmTakesValue, depth, true) + 1;
-    else if (["install", "i", "add", "in", "ins", "inst", "isntall"].includes(sub)) { installs(ctx, "npm", args, at + 1, npmTakesValue); return; }
+    if (["exec", "x"].includes(sub)) rest = runner(ctx, [...args.slice(0, at), ...args.slice(at + 1)], 0, npmTakesValue(ctx), depth, "npm") + 1;
+    else if (NPM_INSTALLS.has(sub)) { installs(ctx, "npm", args, at + 1, npmTakesValue(ctx)); return; }
     else if (["init", "create", "innit"].includes(sub) && args[at + 1] !== undefined) ctx.launch.unidentified = true;
-    else rest = at + 1;
+    else { rest = at + 1; if (NPM_OTHER.has(sub)) ctx.launch.local = true; else if (sub) ctx.launch.unidentified = true; }
   } else if (base === "pnpm" || base === "yarn" || base === "bun") {
     const values = base === "pnpm" ? PNPM_VALUES : base === "yarn" ? YARN_VALUES : BUN_VALUES;
-    const at = walk(args, 0, inSet(values), (flag, value) => { if (otherRegistry(flag, value) && flag !== "-i" && flag !== "-f") ctx.env.set("npm_config_registry", "option"); });
+    const at = walk(args, 0, inSet(values, ctx), (flag, value) => { if (otherRegistry(flag, value) && flag !== "-i" && flag !== "-f" && !scopedRegistry(ctx, flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
     const sub = args[at] ?? "", without = [...args.slice(0, at), ...args.slice(at + 1)];
-    if (sub === "dlx" || (sub === "x" && base === "bun")) rest = runner(ctx, without, 0, inSet(values), depth) + 1;
-    else if (["add", "install", "i"].includes(sub)) { installs(ctx, "npm", args, at + 1, inSet(values)); return; }
-    else if (sub === "global" && args[at + 1] === "add") { installs(ctx, "npm", args, at + 2, inSet(values)); return; }
+    if (sub === "dlx" || (sub === "x" && base === "bun")) rest = runner(ctx, without, 0, inSet(values, ctx), depth, base) + 1;
+    else if (["add", "a", "install", "i", "link", "ln", "update", "up", "upgrade"].includes(sub)) { installs(ctx, "npm", args, at + 1, inSet(values, ctx)); return; }
+    else if (sub === "global" && args[at + 1] === "add") { installs(ctx, "npm", args, at + 2, inSet(values, ctx)); return; }
     else if (["create", "init", "c"].includes(sub) && args[at + 1] !== undefined) ctx.launch.unidentified = true;
-    else rest = at + 1;
+    else { rest = at + 1; if (sub) ctx.launch.local = true; } // a script of the project, or a file
   } else if (base === "uvx") rest = uvRunner(ctx, args, 0, true);
   else if (base === "uv") rest = uv(ctx, args);
   else if (base === "pipx") rest = pipx(ctx, args);
   else if (/^pip[\d.]*$/.test(base)) {
-    const at = walk(args, 0, inSet(PIP_VALUES), (flag, value) => { if (otherRegistry(flag, value)) ctx.env.set("PIP_INDEX_URL", "option"); });
-    if (args[at] === "install") { installs(ctx, "pypi", args, at + 1, inSet(PIP_VALUES)); return; }
+    const at = walk(args, 0, inSet(PIP_VALUES, ctx), (flag, value) => { if (otherRegistry(flag, value)) setEnv(ctx, "PIP_INDEX_URL", "option"); });
+    if (args[at] === "install") { installs(ctx, "pypi", args, at + 1, inSet(PIP_VALUES, ctx)); return; }
   } else if (["docker", "podman", "nerdctl"].includes(base)) rest = docker(ctx, args);
   else if (base === "deno") {
     const spec = args.find((a) => /^(?:npm:|jsr:|https?:)/i.test(a));
-    if (spec && /^npm:/i.test(spec)) addSpec(ctx, "npm", spec.replace(/^npm:\/?/i, "").replace(/^((?:@[^/]+\/)?[^/]+)\/.*$/, "$1"), false);
+    if (spec && /^npm:/i.test(spec)) addSpec(ctx, "npm", /^(?:@[^/]*\/)?[^/]*/.exec(spec.replace(/^npm:\/?/i, ""))![0], false);
     else if (spec) ctx.launch.unidentified = true;
   } else if (base === "dnx" || (base === "go" && args.some((a) => /^[^-].*@/.test(a))) || (["cargo", "gem"].includes(base) && ["install", "exec"].includes(args[0] ?? ""))) {
     ctx.launch.unidentified = true; // registries this engine does not read commands for
+  }
+  if (base === "corepack") ctx.started = args; // `corepack pnpm@9 dlx pkg`
+  if (ctx.started) {
+    const [first = "", ...more] = ctx.started, name = programName(first.slice(0, 300).replace(/(?!^)[@=<>~![].*$/s, ""));
+    ctx.started = undefined;
+    if (NESTED.has(name) || INTERPRETERS.some(([program]) => program.test(name))) { command(ctx, [name, ...more], depth + 1); return; }
   }
   for (const [name, option, values] of INTERPRETERS) {
     if (!name.test(base) || cli) continue;
     for (let j = 0; j < args.length && args[j]!.startsWith("-") && args[j] !== "-m"; j++) {
       if (values.has(args[j]!)) j++;
-      else if (option.test(args[j]!)) { ctx.launch.inline = true; return; }
+      else if (option.test(args[j]!)) {
+        ctx.launch.inline = ctx.launch.local = true;
+        if (LAUNCHER_TEXT.test(args.join(" "))) ctx.launch.unidentified = true;
+        return;
+      }
     }
   }
 
+  if (!NESTED.has(base) && !WRAPPERS.has(base) && !BUILTINS.has(base) && !/^pip[\d.]*$/.test(base)) ctx.launch.local = true;
   // Whatever is started may itself start a package: `sudo npx …`, `dotenv -- npx …`, `docker run node npx …`.
-  for (let j = Math.max(0, rest); j < args.length - 1; j++) {
-    if (NESTED.has(programName(args[j]!))) { command(ctx, args.slice(j), depth + 1); return; }
+  for (let j = Math.max(0, rest); j < args.length; j++) {
+    if (/\s/.test(args[j]!.trim())) argumentCommand(ctx, args[j]!, depth);
+    else if (j < args.length - 1 && NESTED.has(programName(args[j]!))) { command(ctx, args.slice(j), depth + 1); return; }
   }
 }
+
+const ASSIGNS = /^[A-Za-z_][\w@:/.-]*=/;
+/** A command given as one argument: `supergateway --stdio "npx -y pkg"`. Text that only mentions a launcher is not one. */
+function argumentCommand(ctx: Context, arg: string, depth: number): void {
+  for (let line of [arg, arg.replace(/^-{0,2}[\w.-]{1,60}=/, "")]) {
+    let commands = splitCommands(line);
+    if (commands.length === 1 && commands[0]!.length === 1 && commands[0]![0] !== line) { line = commands[0]![0]!; commands = splitCommands(line); } // quoted twice
+    const starts = commands.some((tokens) => {
+      const base = programName(tokens.find((t) => !ASSIGNS.test(t)) ?? "");
+      return NESTED.has(base) || WRAPPERS.has(base);
+    });
+    if (starts) { scriptCommands(ctx, line, depth + 1); return; }
+  }
+  if (LAUNCHER_TEXT.test(arg)) ctx.launch.local = true;
+}
+
+/** Only `npx pkg …`, with nothing a shell would add to it. */
+const onlyLauncher = (commands: string[][]) => commands.length === 1 && DIRECT.has(programName(commands[0]![0] ?? ""))
+  && !commands[0]!.some((t) => /[`$&|;<>()\n]/.test(t));
 
 function splitWords(list: string[], separator: RegExp): string[][] {
   const out: string[][] = [[]];
@@ -438,10 +632,11 @@ function splitWords(list: string[], separator: RegExp): string[][] {
 
 /** Read the command line of one MCP server. */
 export function readLaunch(program: string, args: string[], env: Record<string, unknown> = {}): Launch {
-  const launch: Launch = { packages: [], unidentified: false, inline: false };
+  const launch: Launch = { packages: [], unidentified: false, inline: false, local: false };
   const text = [program, ...args].join(" "), trimmed = program.trim();
-  const ctx: Context = { launch, local: false, registryFile: REGISTRY_FILE.test(text),
-    env: new Map(Object.entries(env).filter((e): e is [string, string] => typeof e[1] === "string")) };
+  const ctx: Context = { launch, local: false, registryFile: REGISTRY_FILE.test(text), npm: new Map(),
+    registries: { npm: new Set(), pypi: new Set(), scopes: new Set() } };
+  for (const [key, value] of Object.entries(env)) if (typeof value === "string") setEnv(ctx, key, value);
   // Some configs put the whole command line into `command`. A path with spaces is not one.
   const whole = /\s/.test(trimmed) && (NESTED.has(programName(trimmed.split(/\s/, 1)[0]!))
     || (!NESTED.has(programName(trimmed)) && !/^(?:[a-z]:)?[\\/][^"']*\.(?:exe|cmd|bat|sh|js|py)$/i.test(trimmed)));

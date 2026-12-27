@@ -7,7 +7,7 @@
  * against the advisory database.
  */
 import { readLaunch } from "./launch.js";
-import { excerpt, looksLikeSecretLiteral, redact } from "./redact.js";
+import { excerpt, hasCredentialLiteral, looksLikeSecretLiteral, redact } from "./redact.js";
 import { PERMISSION_RULES } from "./rules/permissions.js";
 import { TEXT_RULES } from "./rules/text.js";
 import type { Finding, NotCompared, PackageRef, ScanReport, Severity, TargetKind, Verdict } from "./types.js";
@@ -81,7 +81,7 @@ function logicalLines(content: string): { line: number; text: string }[] {
 export async function scanSkillFile(path: string, content: string): Promise<ScanReport> {
   guard(content);
   const findings: Finding[] = [];
-  const lines = logicalLines(content);
+  const lines = content.split(/\r\n?|\n/).map((text, i) => ({ line: i + 1, text })), joined = logicalLines(content);
   // Prose wraps: rules about wording read a paragraph as one text. A blank line still ends it.
   const prose = content.replace(/\r\n?/g, "\n").replace(/\n(?=[ \t]*\n)/g, "\n\u0000");
   for (const rule of TEXT_RULES) {
@@ -90,7 +90,7 @@ export async function scanSkillFile(path: string, content: string): Promise<Scan
       location: path, line, excerpt: excerpt(text), owasp_asi: rule.owasp_asi, references: [],
     });
     // One finding per rule per file keeps reports readable.
-    const hit = lines.find(({ text }) => text !== "" && rule.patterns.some((p) => p.test(text)));
+    const hit = (rule.joins ? joined : lines).find(({ text }) => text !== "" && rule.patterns.some((p) => p.test(text)));
     if (hit) { add(hit.line, hit.text); continue; }
     const wrapped = rule.wraps ? rule.patterns.map((p) => (p instanceof RegExp ? p.exec(prose) : null)).find(Boolean) : null;
     if (wrapped) add(prose.slice(0, wrapped.index).split("\n").length, wrapped[0].replace(/\s+/g, " "));
@@ -106,6 +106,13 @@ interface McpServerEntry {
   url?: unknown;
   serverUrl?: unknown;
   httpUrl?: unknown;
+  headers?: unknown;
+  http_headers?: unknown;
+  requestInit?: unknown;
+  source?: unknown;
+  settings?: unknown;
+  enabled?: unknown;
+  disabled?: unknown;
 }
 
 /** JSON with comments and trailing commas, which VS Code, Cursor and Zed accept. */
@@ -155,14 +162,22 @@ function serverMaps(root: unknown): { prefix: string; servers: Record<string, un
   for (const key of ["mcpServers", "servers", "mcp_servers", "context_servers", "mcp.servers", "amp.mcpServers"]) add("", root[key]);
   if (isObject(root.mcp)) {
     if (root.mcp.servers !== undefined || root.mcp.mcpServers !== undefined) { add("", root.mcp.servers); add("", root.mcp.mcpServers); }
-    else if (Object.values(root.mcp).some(looksLikeServer)) add("", root.mcp);
+    // OpenCode; an entry can also only switch a server from another file on or off.
+    else if (Object.values(root.mcp).every((v) => looksLikeServer(v) || (isObject(v) && typeof v.enabled === "boolean")) || Object.values(root.mcp).some(looksLikeServer)) add("", root.mcp);
+    else if (Object.keys(root.mcp).every((key) => key === "allowed" || key === "excluded")) add("", {}); // Gemini CLI: names of servers, not servers
   }
   if (isObject(root.projects)) {
     for (const [project, value] of Object.entries(root.projects)) if (isObject(value)) add(`${project}:`, value.mcpServers);
   }
-  if (!maps.length && Object.values(root).some(looksLikeServer)) add("", root);
+  if (!maps.length && Object.values(root).some(looksLikeServer)) add("", Object.fromEntries(Object.entries(root).filter(([, value]) => looksLikeServer(value))));
   return maps;
 }
+
+/** A server's name in a report. It is repeated in every finding, so a very long one is cut. */
+const shortName = (name: string) => (name.length > 120 ? `${name.slice(0, 119)}…` : name);
+/** `Authorization: Bearer …` with the value written out. */
+const secretHeader = (name: string, value: string) => hasCredentialLiteral(`${name}: ${value}`)
+  || (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.trim()) && looksLikeSecretLiteral(value.replace(/^\s*(?:Bearer|Basic|Token)\s+/i, "")));
 
 const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((a): a is string => typeof a === "string") : []);
 
@@ -194,12 +209,12 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
     unread(path, "NO_SERVERS_FOUND", "No MCP server list was found in this file, so nothing in it was checked. Send the part that holds the servers, for example `mcpServers`.");
   }
   for (const [name, entry] of maps.flatMap((m) => Object.entries(m.servers).map(([key, value]) => [m.prefix + key, value] as const))) {
-    const where = `${path}#${name}`;
+    const where = `${path}#${shortName(name)}`;
     if (!isObject(entry)) { unread(where, "PACKAGE_UNIDENTIFIED", "This entry is not an MCP server definition we can read, so it was not checked."); continue; }
     const server = entry as McpServerEntry;
     const [program, ...args] = commandLine(server), shown = [program, ...args].join(" ");
-    const env = isObject(server.env) ? server.env : isObject(server.environment) ? server.environment
-      : isObject(server.command) && isObject(server.command.env) ? server.command.env : undefined;
+    const env = Object.fromEntries([server.env, server.environment, isObject(server.command) ? server.command.env : undefined]
+      .flatMap((e) => (isObject(e) ? Object.entries(e) : [])));
     const url = [server.url, server.serverUrl, server.httpUrl].find((u): u is string => typeof u === "string");
 
     if (program !== undefined) {
@@ -219,7 +234,7 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
       if (launch.unidentified) {
         unread(where, "PACKAGE_UNIDENTIFIED", "This server starts or installs a package whose name or version we could not read, for example from a URL, a git address, "
           + "a requirements file or a variable. That package was not compared with any advisory or malicious-package list.", shown);
-      } else if (!launch.packages.length) notCompared.push({ location: where, reason: "LOCAL_COMMAND" });
+      } else if (launch.local || !launch.packages.length) notCompared.push({ location: where, reason: "LOCAL_COMMAND" });
       if (launch.inline) {
         findings.push({
           rule_id: "MCP004", severity: "high", title: "MCP server is an inline command",
@@ -228,6 +243,9 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
         });
       }
     } else if (url !== undefined) notCompared.push({ location: where, reason: "REMOTE_SERVER" });
+    // A Zed extension or its settings, or a server that is switched off: this file does not say what would run.
+    else if (server.source === "extension" || isObject(server.settings)) notCompared.push({ location: where, reason: "LOCAL_COMMAND" });
+    else if (server.enabled === false || server.disabled === true) continue;
     else unread(where, "PACKAGE_UNIDENTIFIED", "This server has no command or URL we can read, so it was not checked.");
 
     if (url !== undefined && /^http:\/\//i.test(url) && !/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url)) {
@@ -238,14 +256,17 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
       });
     }
 
-    if (env) {
+    {
       const literal = Object.entries(env)
         .filter(([, v]) => typeof v === "string" && looksLikeSecretLiteral(v))
         .map(([k]) => k);
+      for (const headers of [server.headers, server.http_headers, isObject(server.requestInit) ? server.requestInit.headers : undefined]) {
+        if (isObject(headers)) for (const [k, v] of Object.entries(headers)) if (typeof v === "string" && secretHeader(k, v)) literal.push(k);
+      }
       if (literal.length > 0) {
         findings.push({
           rule_id: "MCP002", severity: "high", title: "Credentials written inline in the MCP config",
-          detail: `Literal secret values are set for ${literal.join(", ")}. Every agent and tool that can read this file inherits them, ` +
+          detail: `Literal secret values are set for ${literal.slice(0, 10).map((k) => redact(shortName(k))).join(", ")}${literal.length > 10 ? ` and ${literal.length - 10} more` : ""}. Every agent and tool that can read this file inherits them, ` +
             "and the file is easy to commit by mistake. Reference an environment variable or secret store instead.",
           location: where, owasp_asi: ["ASI03"], references: [],
         });

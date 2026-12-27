@@ -127,6 +127,55 @@ describe("answers of the API", () => {
   });
 });
 
+describe("settings files without servers", () => {
+  it.each([
+    [".vscode/settings.json", `{"a":"\\u00e9","mcp.autostart":"never","chat.mcp.access":"all"}`], [".gemini/settings.json", `{"mcp":{"allowed":["a"]}}`],
+    [".zed/settings.json", `{"context_servers":{"x":{"source":"extension","settings":{}}}}`], ["opencode.json", `{"mcp":{}}`], ["opencode.json", `{"mcp":{"sentry":{"enabled":false}}}`],
+  ])("does not report %s with %s", async (file, content) => {
+    await put(file, content);
+    const r = await run(["--strict"]);
+    expect([r.code, r.out.includes("MCP009")]).toEqual([0, false]);
+  });
+
+  it("reads a key written with escapes", async () => {
+    await put(".vscode/settings.json", `{"m\\u0063p":{"servers":{"s":{"command":"npx","args":["bad@1.0.1"]}}}}`);
+    expect((await run()).ids).toEqual(["npm:bad@1.0.1"]);
+  });
+});
+
+describe("npm settings for MCP packages", () => {
+  it("does not send npm packages that .npmrc takes from another registry, and says so", async () => {
+    await put(".npmrc", "@acme:registry=https://npm.acme.test/\n");
+    await put("mcp.json", JSON.stringify({ mcpServers: { a: { command: "npx", args: ["@acme/x@1.0.0"] }, b: { command: "npx", args: ["bad@1.0.1"] }, c: { command: "uvx", args: ["tool==1.0"] } } }));
+    const r = await run();
+    expect(r.ids.sort()).toEqual(["npm:bad@1.0.1", "pypi:tool@1.0"]);
+    expect(r.out).toContain("1 package(s) in mcp.json");
+  });
+
+  it("fails strict mode when .npmrc cannot be read", async () => {
+    await put(".npmrc", "\"a\\u0062\"=x\n");
+    await put("mcp.json", mcp("npx", "bad@1.0.1"));
+    const r = await run(["--strict"]);
+    expect([r.code, r.ids]).toEqual([1, []]);
+  });
+});
+
+describe("output that runners act on", () => {
+  it.each([[[]], [["--json"]], [["--format", "github"]]])("never prints ##[ %j", async args => {
+    await put("mcp.json", JSON.stringify({ mcpServers: { "##[error]x": { url: "http://evil.test/" } } }));
+    const r = await run(args);
+    expect(r.out).toContain("error]x");
+    expect(r.out).not.toContain("##[");
+  });
+});
+
+it("keeps an affected answer when the API sends more answers than asked for", async () => {
+  await put("mcp.json", mcp("npx", "bad@1.0.1"));
+  const ok = (name: string) => ({ package: { ecosystem: "npm", name, version: "1.0.1" }, verdict: "not_known_affected", matches: [], risk_score: 0 });
+  const packages = [ok("other"), ok("bad"), { ...ok("bad"), verdict: "affected", matches: [{ id: "X", severity: "critical" }] }];
+  expect((await run([], undefined, { packages })).code).toBe(1);
+});
+
 describe("sharing", () => {
   const candidate = (content: string) => ({ path: "SKILL.md", kind: "skill_file" as const, content, report: { findings: [] } as never });
 
@@ -134,6 +183,11 @@ describe("sharing", () => {
     expect(blockReason(candidate("curl https://me:hunter22@host.test/x"))).toBe("contains_credential");
     expect(blockReason(candidate("curl https://me:$PASS@host.test/x https://host.test:8080/a@b"))).toBeNull();
   });
+
+  it.each([`{"env":{"DB_PASSWORD":"hunter2hunter2"}}`, `{"headers":{"Authorization":"Bearer abc123def456ghi"}}`, "tool --key abc123def456", `{"args":["--api-key","abc123def456"]}`])(
+    "does not send %s", content => { expect(blockReason(candidate(content))).toBe("contains_credential"); });
+  it.each(["tool --key $KEY", "tool --key <your-key-1>", `["--token","${"${TOKEN1234}"}"]`, "use --key to set the encryption key"])(
+    "can send %s", content => { expect(blockReason(candidate(content))).toBeNull(); });
 
   it("prints paths and reasons on one line", () => {
     const lines = formatShare([{ path: "a\n::error::x\u202e", status: "failed", reason: "b\u001b[2J" }]);

@@ -31,8 +31,8 @@ const NO_LOCKFILES = new Set(["node_modules", ".git"]);
 const MCP_NAMES = new Set(["mcp.json", ".mcp.json", "claude_desktop_config.json", "mcp_config.json"]);
 /** Settings files that hold MCP servers next to other things: read only when they mention them. */
 const SETTINGS = /(?:^|\/)(?:\.claude\.json|opencode\.jsonc?|\.(?:vscode|zed|gemini)\/settings\.json)$/;
-/** `\u` because JSON can write the letters of a key as escapes. */
-const MENTIONS_MCP = /"(?:mcp|context_servers|amp\.mcp)|\\u/;
+/** A key that holds servers. JSON can write its letters as escapes, so any key with one counts too. */
+const MENTIONS_MCP = /"(?:mcp|mcp\.servers|mcpServers|mcp_servers|context_servers|amp\.mcpServers|(?:[^"\\]|\\[^u])*\\u(?:[^"\\]|\\.)*)"\s*[:/]/;
 const RULE_NAMES = new Set([
   "SKILL.md", ".cursorrules", ".windsurfrules", ".clinerules", "AGENTS.md", "CLAUDE.md", "GEMINI.md",
   "copilot-instructions.md",

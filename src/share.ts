@@ -33,10 +33,14 @@ export function samplesUrl(apiUrl?: string): string {
 /** `https://user:password@host`; a variable or a placeholder is not a password. */
 const URL_PASSWORD = /:\/\/[^\s/@:"'`<>]{0,200}:[^\s/@$<{"'`][^\s/@"'`<>]{3,500}@/;
 
+/** `--api-key value` or `"--api-key", "value"` with a value written out. */
+const OPTION_SECRET = /--?[a-z-]{0,30}(?:password|passwd|token|secret|credential|key|pat)s?["']?[=,\s]\s{0,20}["']?([^\s"',$<{%-][^\s"',]{7,})/gi;
+const hasOptionSecret = (text: string) => [...text.matchAll(OPTION_SECRET)].some(m => /[0-9]/.test(m[1]!) && /[a-z]/i.test(m[1]!));
+
 /** Why a file must not be sent, or null when it may be offered. */
 export function blockReason(c: Candidate): string | null {
   if (new TextEncoder().encode(c.content).length > MAX_SAMPLE_BYTES) return "file_too_large";
-  if (hasCredentialLiteral(c.content) || URL_PASSWORD.test(c.content) || c.report.findings.some(f => f.rule_id === "MCP002")) return "contains_credential";
+  if (hasCredentialLiteral(c.content) || URL_PASSWORD.test(c.content) || hasOptionSecret(c.content) || c.report.findings.some(f => f.rule_id === "MCP002")) return "contains_credential";
   return null;
 }
 

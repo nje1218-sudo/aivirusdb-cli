@@ -22,7 +22,7 @@ npx aivirusdb scan .
 | `MCP001` | medium | MCP server package started without an exact version (can change after you approved it) |
 | `MCP002` | high | Credentials written inline in an MCP config |
 | `MCP003` | high | Remote MCP server over plain HTTP |
-| `MCP004` | high | MCP server that is code written in the config (`bash -c`, `python -c`, `node -e`) |
+| `MCP004` | high | MCP server that is code written in the config (`bash -c`, `cmd /c`, `powershell -c`, `python -c`, `node -e`) and does more than start one package |
 | `MCP009` | low | Part of an MCP config could not be checked, for example a package started from a URL or a git address |
 | `SKL001` | high | Instructions to read local credential files (`.env`, cloud/SSH keys, registry tokens) |
 | `SKL002` | critical | Download-and-execute of remote code |
@@ -195,7 +195,8 @@ neither is a statement that a version is safe.
 
 ### What is sent
 
-Packages that an MCP config takes from another registry are counted and not sent. MCP servers that run a local
+Packages that an MCP config takes from another registry, or npm packages when an `.npmrc` in the project
+root or above it names another registry, are counted and not sent. MCP servers that run a local
 program or are reached by URL have no package to look up; the output says how many there are.
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings

@@ -5,6 +5,7 @@ import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type PackageRef, type ScanReport, type Severity } from "./engine/index.js";
 import { plainVersion } from "./lockfiles/common.js";
 import { readLockfiles, type LockfileSummary } from "./lockfiles/index.js";
+import { Settings } from "./lockfiles/registry.js";
 
 export interface ScanOptions {
   root: string;
@@ -51,12 +52,17 @@ export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
   const errors: { path: string; error: string }[] = [];
   const mcpElsewhere: ProjectScan["mcp_elsewhere"] = [];
   const found = new Packages();
+  let npxPublic: ((name: string) => boolean) | undefined;
+  if (files.some(f => f.kind === "mcp_config")) {
+    npxPublic = await new Settings(options.root).npxPublic();
+    if (!npxPublic) errors.push({ path: ".npmrc", error: "registry_settings_unreadable" });
+  }
   for (const file of files) {
     try {
       const report = file.kind === "mcp_config" ? await scanMcpConfig(file.path, file.content) : await scanSkillFile(file.path, file.content);
       reports.push(report);
       let elsewhere = 0;
-      for (const { other_registry, ...p } of report.packages) if (other_registry) elsewhere++; else found.add(p, 0, { path: file.path });
+      for (const { other_registry, ...p } of report.packages) if (other_registry || (p.ecosystem === "npm" && !npxPublic?.(p.name))) elsewhere++; else found.add(p, 0, { path: file.path });
       if (elsewhere) mcpElsewhere.push({ path: file.path, packages: elsewhere });
       options.onFile?.(file, report);
     } catch (e) {

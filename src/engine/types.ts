@@ -44,7 +44,7 @@ export interface NotCompared {
   /**
    * PACKAGE_UNIDENTIFIED: a package is started or installed, but its name could not be read (also reported as MCP009).
    * NO_SERVERS_FOUND: no MCP server was found in the file (also reported as MCP009).
-   * LOCAL_COMMAND: a program or script on the machine. REMOTE_SERVER: a server reached by URL.
+   * LOCAL_COMMAND: a program or script on the machine runs, alone or next to packages that were read. REMOTE_SERVER: a server reached by URL.
    */
   reason: "PACKAGE_UNIDENTIFIED" | "NO_SERVERS_FOUND" | "LOCAL_COMMAND" | "REMOTE_SERVER";
 }
