@@ -834,7 +834,9 @@ describe("ways to install something that the main file does not show", () => {
     [".yarnrc", `--cwd "node_modules/sub"\n`], [".yarnrc", `"--install.cwd" x\n`], ["pnpm-workspace.yaml", "lockfileDir: node_modules/lk\n"],
     [".yarnrc", "foo bar\r--cwd node_modules/x\n"], [".yarnrc", `--cwd: "node_modules/x"\n`], [".yarnrc", `foo, --cwd "node_modules/x"\n`],
     [".yarnrc", "--install.no-lockfile true\n"], [".yarnrc", `--mutex "--cwd"\n`], [".yarnrc", `foo:\n  bar x\n`], [".yarnrc.yml", "lockfileFilename: [a]\n"],
-    [".npmrc", "foo=bar\rlockfile-dir=node_modules/x\n"], [".npmrc", "lockfile-dir;x=node_modules/x\n"], [".npmrc", "lockfileDir = x\n"], [".npmrc", "[a]\nregistry=https://registry.npmjs.org\n"],
+    [".yarnrc", "a 1--install.no-lockfile:true\n"], [".yarnrc", "a true--install.no-lockfile:true\n"], [".yarnrc", "true--cwd x\n"],
+    [".yarnrc", `--install.emoji "\\u002d-no-lockfile"\n`], [".yarnrc", "--*.no-lockfile true\n"], [".npmrc", `'"lockfile-dir"'=node_modules/lk\n`], [".npmrc", `'["lockfile-dir"]'=x\n`],
+    [".npmrc", "foo=bar\rlockfile-dir=node_modules/x\n"], [".npmrc", "lockfile-dir;x=node_modules/x\n"], [".npmrc", "lockfileDir = x\n"], [".npmrc", "lockfile-dir\n"], [".npmrc", "[a]\nregistry=https://registry.npmjs.org\n"],
   ])("reports %s when it changes what gets installed, even without a lockfile next to it: %j", async (file, content) => {
     await put(`app/${file}`, content);
     await put("requirements.txt", "good==1.0.0\n");
@@ -860,8 +862,8 @@ describe("ways to install something that the main file does not show", () => {
   });
 
   it("accepts ordinary installer settings", async () => {
-    await put(".npmrc", "engine-strict=true\nsave-exact=true\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\npublic-hoist-pattern[]=*x*\nreplace-registry-host=never\n");
-    await put(".yarnrc", `# yarn lockfile v1\n\n\nregistry "https://registry.yarnpkg.com"\nlastUpdateCheck 1600000000000\nyarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n--add.exact true\nnetwork-timeout 600000\n`);
+    await put(".npmrc", "engine-strict=true\nsave-exact=true\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n${HOST}:_authToken=x\npublic-hoist-pattern[]=*x*\nreplace-registry-host=never\n");
+    await put(".yarnrc", `# yarn lockfile v1\n\n\nregistry "https://registry.yarnpkg.com"\nlastUpdateCheck 1600000000000\nyarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n--add.exact true\n--install.audit true\n--scripts-prepend-node-path true\nnetwork-timeout 600000\n`);
     await put(".yarnrc.yml", "nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn.cjs\n");
     await put("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
     await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));
