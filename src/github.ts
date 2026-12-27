@@ -4,6 +4,7 @@
  */
 import { actionLines, actionsHeading, omittedNote, orderedActions, sources, versionList } from "./actions.js";
 import { isLockfile } from "./discover.js";
+import { isSettingsFile } from "./lockfiles/registry.js";
 import { lockfileLine, lookupWarning } from "./format.js";
 import { elsewhereNote, nothingChecked, serversNote, type ProjectScan } from "./scan.js";
 import { oneLine, visible } from "./text.js";
@@ -71,7 +72,7 @@ const UNREAD_REASONS = new Set(["format_not_supported", "symlink_not_followed", 
 function unreadLockfiles(scan: ProjectScan): { path: string; why: string }[] {
   if (!scan.lockfiles) return [];
   return [...scan.errors.map(e => ({ path: e.path, why: e.error })), ...scan.skipped.map(s => ({ path: s.path, why: s.reason }))]
-    .filter(x => isLockfile(x.path) || UNREAD_REASONS.has(x.why));
+    .filter(x => isLockfile(x.path) || isSettingsFile(x.path.slice(x.path.lastIndexOf("/") + 1)) || UNREAD_REASONS.has(x.why));
 }
 
 function cell(value: string): string {

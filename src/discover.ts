@@ -6,6 +6,7 @@
  */
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { isSettingsFile } from "./lockfiles/registry.js";
 
 export type FileKind = "mcp_config" | "skill_file";
 
@@ -21,9 +22,10 @@ const MAX_FILES = 500;
 const MAX_DEPTH = 12;
 export const MAX_LOCKFILE_BYTES = 20_000_000;
 const MAX_LOCKFILES = 100;
+const MAX_SETTINGS = 1000;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".venv", "venv", "__pycache__", "vendor", "target"]);
 
-/** Folders that no installer takes a lockfile from. The other SKIP_DIRS are still searched for lockfiles. */
+/** Folders where lockfiles are copies that come with packages. Settings that point an installer there are reported. The other SKIP_DIRS are still searched for lockfiles. */
 const NO_LOCKFILES = new Set(["node_modules", ".git"]);
 
 const MCP_NAMES = new Set(["mcp.json", ".mcp.json", "claude_desktop_config.json", "mcp_config.json"]);
@@ -80,17 +82,20 @@ export interface DiscoverResult {
   files: FoundFile[];
   /** Relative paths of lockfiles; empty unless asked for. They are read one at a time, later. */
   lockfiles: string[];
+  /** Relative paths of installer settings; empty unless lockfiles are asked for. */
+  settings: string[];
   skipped: { path: string; reason: string }[];
 }
 
 export async function discover(root: string, options: { lockfiles?: boolean } = {}): Promise<DiscoverResult> {
   const files: FoundFile[] = [];
   const lockfiles: string[] = [];
+  const settings: string[] = [];
   const skipped: { path: string; reason: string }[] = [];
   // Each limit is reported once, with the first path that went over it.
   const reached = new Set<string>();
   const limit = (reason: string, path: string) => { if (!reached.has(reason)) { reached.add(reason); skipped.push({ path, reason }); } };
-  const done = () => reached.has("too_many_files") && (!options.lockfiles || reached.has("too_many_lockfiles"));
+  const done = () => reached.has("too_many_files") && (!options.lockfiles || (reached.has("too_many_lockfiles") && reached.has("too_many_settings_files")));
 
   async function walk(dir: string, depth: number, lockfilesOnly: boolean): Promise<void> {
     const here = relative(root, dir).split(sep).join("/") || ".";
@@ -124,6 +129,10 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
         else lockfiles.push(rel);
         continue;
       }
+      if (options.lockfiles && isSettingsFile(entry.name)) {
+        if (settings.length >= MAX_SETTINGS) limit("too_many_settings_files", rel); else settings.push(rel);
+        continue;
+      }
       if (options.lockfiles && UNSUPPORTED.test(entry.name)) { skipped.push({ path: rel, reason: "format_not_supported" }); continue; }
       const kind = lockfilesOnly ? null : classify(rel);
       if (!kind) continue;
@@ -140,5 +149,5 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
   }
 
   await walk(root, 0, false);
-  return { files, lockfiles, skipped };
+  return { files, lockfiles, settings, skipped };
 }

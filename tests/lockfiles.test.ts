@@ -20,8 +20,8 @@ async function put(rel: string, content: string | Buffer) {
 
 /** Package ids found in the project, and the scan they came from. */
 async function read() {
-  const { lockfiles } = await discover(root, { lockfiles: true });
-  const scan = await readLockfiles(root, lockfiles);
+  const { lockfiles, settings } = await discover(root, { lockfiles: true });
+  const scan = await readLockfiles(root, lockfiles, settings);
   return { ...scan, ids: scan.packages.map(p => `${p.ecosystem}:${p.name}@${p.version ?? ""}`).sort() };
 }
 
@@ -722,7 +722,7 @@ describe("spellings that installers and scanners read differently", () => {
     await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(
       [["langflow", "1.0.0+x"], ["a/node_modules/langflow", "01.0.0"], ["b/node_modules/langflow", "1.0.00"], ["other", "1.0.0-rc.1+b"], ["canary", "1.0.6--canary.9.0"]]
         .map(([name, version]) => [`node_modules/${name}`, { version }])) }));
-    await put("requirements.txt", "langflow==1.0.0.0.0.0.0\n");
+    await put("requirements.txt", "langflow==v01.0.0.0.0.0.0\n");
     const r = await run();
     expect(r.code).toBe(1);
     expect(r.sent.sort()).toEqual(["npm:canary@1.0.6--canary.9.0", "npm:langflow@1.0.0", "npm:other@1.0.0-rc.1", "pypi:langflow@1.0.0"]);
@@ -760,7 +760,7 @@ describe("ways to install something that the main file does not show", () => {
   const PNPM = "lockfileVersion: '9.0'\npackages:\n  good@1.0.0:\n    resolution: {integrity: x}\n";
   const FILE = "https://files.pythonhosted.org/packages/aa/good-1.0.0.tar.gz";
 
-  it.each(["# coding: unicode_escape", "\n#-*- coding=utf-7 -*-", "# vim: set fileencoding:latin-1 :"])("does not trust a requirements file that names its encoding: %j", async line => {
+  it.each(["# coding: unicode_escape", "\n#-*- coding=utf-7 -*-", "#\r# coding: utf-7\r# x", "# vim: set fileencoding:latin-1 :"])("does not trust a requirements file that names its encoding: %j", async line => {
     await put("requirements.txt", `${line}\ngood==1.0.0 #\\nevil==6.6.6\n`);
     await put("other/requirements.txt", "# -*- coding: utf-8 -*-\ngood==1.0.0\n");
     const scan = await read();
@@ -825,14 +825,58 @@ describe("ways to install something that the main file does not show", () => {
     await put("requirements.txt", "good==1.0.0\n");
     await put("b/requirements.txt", "good==1.0.0\n");
     const scan = await read();
-    expect(scan.ids).toEqual(["pypi:good@1.0.0", "pypi:good@1.0.0", "pypi:good@6.6.6"]);
-    expect(scan.summary.files).toContainEqual({ path: "pyproject.toml", packages: 1, left_out: 1, elsewhere: 1 });
+    expect(scan.ids).toEqual(["pypi:good@1.0.0", "pypi:good@1.0.0", "pypi:good@6.6.6", "pypi:other@"]);
+    expect(scan.summary.files).toContainEqual({ path: "pyproject.toml", packages: 2, left_out: 1, elsewhere: 1 });
+  });
+
+  it.each([
+    [".yarnrc.yml", "lockfileFilename: deps.lock\n"], [".npmrc", "lockfile-dir=node_modules/lk\n"], [".npmrc", "\"lockfile\\u002ddir\"=x\n"], [".npmrc", "replace-registry-host=always\n"],
+    [".yarnrc", `--cwd "node_modules/sub"\n`], [".yarnrc", `"--install.cwd" x\n`], ["pnpm-workspace.yaml", "lockfileDir: node_modules/lk\n"],
+  ])("reports %s when it changes what gets installed, even without a lockfile next to it: %j", async (file, content) => {
+    await put(`app/${file}`, content);
+    await put("requirements.txt", "good==1.0.0\n");
+    const scan = await read();
+    expect(scan.errors).toEqual([{ path: `app/${file}`, error: "settings_change_what_is_installed" }]);
+    expect(scan.ids).toEqual(["pypi:good@1.0.0"]);
+  });
+
+  it("accepts ordinary installer settings", async () => {
+    await put(".npmrc", "engine-strict=true\nsave-exact=true\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\npublic-hoist-pattern[]=*x*\nreplace-registry-host=never\n");
+    await put(".yarnrc", `yarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n`);
+    await put(".yarnrc.yml", "nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn.cjs\n");
+    await put("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));
+    const scan = await read();
+    expect([scan.errors, scan.ids]).toEqual([[], ["npm:good@1.0.0"]]);
+  });
+
+  it("follows includes the way the system does, through links", async () => {
+    await put("requirements.txt", "-r a/../b.txt\n");
+    await put("b.txt", "good==1.0.0\n");
+    await put("x/y/keep", "");
+    await put("x/b.txt", "evil==6.6.6\n");
+    await symlink("x/y", join(root, "a"));
+    expect((await read()).ids).toEqual(["pypi:evil@6.6.6"]);
+  });
+
+  it("checks the package a wheel in uv.lock belongs to", async () => {
+    await put("uv.lock", `version = 1\n[[package]]\nname = "good-lib"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n`
+      + `sdist = { url = "https://files.pythonhosted.org/packages/a/good_lib-1.0.0.tar.gz" }\nwheels = [{ url = "https://files.pythonhosted.org/packages/a/evil_pkg-1.0.0-py3-none-any.whl" }]\n`);
+    expect((await read()).ids).toEqual(["pypi:evil_pkg@1.0.0", "pypi:good-lib@1.0.0"]);
+  });
+
+  it("checks uv overrides that are ranges or in another folder, and withholds them next to a private index", async () => {
+    await put("app/uv.toml", `override-dependencies = ["good>=6.6.6,<=6.6.6"]\nconstraint-dependencies = ["other<2"]\n`);
+    await put("requirements.txt", "good==1.0.0\n");
+    expect((await read()).ids).toEqual(["pypi:good@", "pypi:good@1.0.0"]);
+    await put("requirements.txt", "--index-url https://pypi.acme.test/simple\ngood==1.0.0\n");
+    expect((await read()).ids).toEqual([]);
   });
 
   it("reports a Yarn lockfile when the settings give it another name", async () => {
     await put("yarn.lock", "__metadata:\n  version: 6\n");
     await put(".yarnrc.yml", "lockfileFilename: other.lock\n");
-    expect((await read()).errors).toEqual([{ path: "yarn.lock", error: "registry_settings_unreadable" }]);
+    expect((await read()).errors).toEqual([{ path: "yarn.lock", error: "registry_settings_unreadable" }, { path: ".yarnrc.yml", error: "settings_change_what_is_installed" }]);
   });
 
   it("stays fast when many files share large settings", async () => {

@@ -46,7 +46,7 @@ export interface ProjectScan {
 }
 
 export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
-  const { files, lockfiles, skipped } = await discover(options.root, { lockfiles: options.lockfiles });
+  const { files, lockfiles, settings, skipped } = await discover(options.root, { lockfiles: options.lockfiles });
   const reports: ScanReport[] = [];
   const errors: { path: string; error: string }[] = [];
   const mcpElsewhere: ProjectScan["mcp_elsewhere"] = [];
@@ -68,7 +68,7 @@ export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
   }
   let lockSummary: LockfileSummary | undefined;
   if (options.lockfiles) {
-    const locks = await readLockfiles(options.root, lockfiles);
+    const locks = await readLockfiles(options.root, lockfiles, settings);
     lockSummary = locks.summary;
     errors.push(...locks.errors);
     skipped.push(...locks.skipped);
