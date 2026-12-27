@@ -103,7 +103,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
     if (sharing && format !== "text") scan.samples = await sharing();
     if (format === "json") {
       // JSON.stringify leaves these control characters as they are; a terminal may act on them.
-      io.out(JSON.stringify(scan, null, 2).replace(/[\x7f-\x9f\u2028\u2029]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
+      io.out(JSON.stringify(scan, null, 2).replace(/[\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
       if (strictFailed) for (const line of formatStrict(scan)) io.err(line);
     } else if (format === "github") {
       // The runner also acts on its older `##[command]` form, anywhere in a line.

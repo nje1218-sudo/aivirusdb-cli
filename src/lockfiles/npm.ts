@@ -47,10 +47,11 @@ function parseV2(packages: Json, lines: Map<string, number>, npmDefault: NpmDefa
     if (path === "") continue;
     const line = lines.get(path);
     if (!isObject(entry)) { out.problem(line); continue; }
-    if (!path.includes(FOLDER)) { out.leaveOut("npm", `workspace:${path}`); continue; }
+    // A workspace has no address; a folder that is filled from a registry is a package like any other.
+    if (!path.includes(FOLDER) && !isPublicNpm(text(entry.resolved) ?? "")) { out.leaveOut("npm", `workspace:${path}`, "", true); continue; }
     const resolved = text(entry.resolved);
-    if (entry.link === true) { out.leaveOut("npm", `workspace:${resolved ?? path}`); continue; }
-    const name = text(entry.name) ?? path.slice(path.lastIndexOf(FOLDER) + FOLDER.length);
+    if (entry.link === true) { out.leaveOut("npm", `workspace:${resolved ?? path}`, "", true); continue; }
+    const name = text(entry.name) ?? (path.includes(FOLDER) ? path.slice(path.lastIndexOf(FOLDER) + FOLDER.length) : path.slice(path.lastIndexOf("/") + 1));
     const version = text(entry.version);
     const nested = path.lastIndexOf(`/${FOLDER}`);
     const ok = isPublic(resolved, name, entry.inBundle === true && nested > 0 ? origin.get(path.slice(0, nested)) : undefined, npmDefault);

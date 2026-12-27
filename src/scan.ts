@@ -3,6 +3,7 @@ import { BATCH_SIZE, lookupPackages, MAX_REQUESTS, packageKey, type Fetch, type 
 import type { ShareResult } from "./share.js";
 import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type PackageRef, type ScanReport, type Severity } from "./engine/index.js";
+import { plainVersion } from "./lockfiles/common.js";
 import { readLockfiles, type LockfileSummary } from "./lockfiles/index.js";
 
 export interface ScanOptions {
@@ -112,7 +113,8 @@ class Packages {
   private readonly entries = new Map<string, { ref: PackageRef; rank: number; locations: Location[] }>();
 
   /** Lower ranks are looked up first: MCP servers, direct dependencies, undetermined, transitive. */
-  add(ref: PackageRef, rank: number, location: Location): void {
+  add(written: PackageRef, rank: number, location: Location): void {
+    const ref = written.version === undefined ? written : { ...written, version: plainVersion(written.ecosystem, written.version) };
     const key = packageKey(ref), known = this.entries.get(key);
     if (!known) { this.entries.set(key, { ref, rank, locations: [location] }); return; }
     known.rank = Math.min(known.rank, rank);
@@ -141,7 +143,7 @@ export function lookupProblem(scan: ProjectScan): string | null {
 }
 
 export const includesNotRead = (n: number) =>
-  `${n} file(s) included by a requirements file not checked (name is not requirements*.txt, outside the project, or unreadable)`;
+  `${n} file(s) included by a requirements file not checked (outside the project, missing or unreadable)`;
 const NO_LOCKFILE = "no supported lockfile could be read, so no dependencies were checked";
 
 /** Shown with --lockfiles when no lockfile was read, or when nothing in one or more of them could be checked; null otherwise. */
@@ -151,6 +153,12 @@ export function nothingChecked(scan: ProjectScan): string | null {
   if (l.files.length === 0) return NO_LOCKFILE;
   const files = l.files.filter(f => f.packages === 0 && f.left_out > 0);
   return files.length ? `no dependencies were checked in ${examples(files.map(f => f.path))}: every package there was left out because it may not come from the public npm registry or PyPI` : null;
+}
+
+/** Shown when some packages come from somewhere the scan does not look; null otherwise. */
+export function elsewhereNote(scan: ProjectScan): string | null {
+  const files = (scan.lockfiles?.files ?? []).filter(f => f.elsewhere > 0 && f.packages > 0);
+  return files.length ? `not checked, because they come from another registry, git or a URL: ${examples(files.map(f => `${f.elsewhere} package(s) in ${f.path}`))}` : null;
 }
 
 const examples = (items: string[]) => items.slice(0, 5).join(", ") + (items.length > 5 ? `, and ${items.length - 5} more` : "");

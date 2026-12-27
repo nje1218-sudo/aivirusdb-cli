@@ -1,11 +1,13 @@
 /**
  * Registry settings next to a lockfile (.npmrc, .yarnrc, .yarnrc.yml,
- * pnpm-workspace.yaml), in its folder or a parent folder inside the project.
+ * pnpm-workspace.yaml, uv.toml, pyproject.toml), in its folder or a parent
+ * folder inside the project or its git checkout.
  * Only the registry addresses are used; tokens are never kept or printed.
  */
 import { lstat, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { isPublicNpm, LockfileError, type NpmDefault } from "./common.js";
+import { dirname, join } from "node:path";
+import { isPublicNpm, isPublicPypi, LockfileError, type NpmDefault } from "./common.js";
+import { parseToml, TomlTable } from "./toml.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
 const MAX_BYTES = 1_000_000;
@@ -56,6 +58,55 @@ const FILES: [string, (content: string) => Registries][] = [
 ];
 
 /**
+ * The folder of a file and its parents, up to the top of the git checkout when the scanned folder is in one,
+ * otherwise up to the scanned folder.
+ */
+async function foldersAbove(root: string, file: string): Promise<string[]> {
+  const parts = file.split("/").slice(0, -1), out: string[] = [];
+  for (let depth = parts.length; depth >= 0; depth--) out.push(join(root, ...parts.slice(0, depth)));
+  const above: string[] = [];
+  for (let dir = root; ; dir = dirname(dir)) {
+    if (dir !== root) above.push(dir);
+    try { await lstat(join(dir, ".git")); return [...out, ...above]; } catch { /* keep looking */ }
+    if (dirname(dir) === dir) return out;
+  }
+}
+
+/** A settings file, undefined when there is none; throws when it cannot be read. */
+async function readSettings(path: string): Promise<string | undefined> {
+  let info;
+  try { info = await lstat(path); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw e;
+  }
+  if (!info.isFile() || info.size > MAX_BYTES) throw new Error("settings_unreadable");
+  return (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
+}
+
+/** Whether uv settings near a requirements file name an index other than PyPI, or cannot be read. */
+export async function uvUsesOtherIndex(root: string, file: string): Promise<boolean> {
+  for (const folder of await foldersAbove(root, file)) {
+    for (const name of ["uv.toml", "pyproject.toml"]) {
+      let content: string | undefined;
+      try {
+        content = await readSettings(join(folder, name));
+        if (content === undefined || (name === "pyproject.toml" && !/\buv\b|\\/.test(content))) continue;
+        const top = parseToml(content), uv = name === "uv.toml" ? top : top.table("tool")?.table("uv");
+        for (const table of [uv, uv?.table("pip")]) if (table && otherIndex(table)) return true;
+      } catch { return true; }
+    }
+  }
+  return false;
+}
+
+function otherIndex(uv: TomlTable): boolean {
+  const extra = uv.get("extra-index-url"), index = uv.get("index");
+  const urls = [uv.get("index-url"), ...(Array.isArray(extra) ? extra : [extra]),
+    ...(Array.isArray(index) ? index : [index]).map(i => i instanceof TomlTable ? i.get("url") ?? "" : i)].filter(u => u !== undefined);
+  return uv.has("find-links") || uv.get("no-index") === "true" || urls.some(u => typeof u !== "string" || !isPublicPypi(u));
+}
+
+/**
  * Decide, for packages whose lockfile entry names no registry, whether they come
  * from the public one. Any settings file that points elsewhere wins. A settings
  * file that cannot be read makes the question unanswerable, which is an error.
@@ -63,18 +114,11 @@ const FILES: [string, (content: string) => Registries][] = [
 export async function npmDefaults(root: string, lockfile: string): Promise<NpmDefault> {
   const settings: Registries[] = [];
   let unreadable = false;
-  const folders = lockfile.split("/").slice(0, -1);
-  for (let depth = folders.length; depth >= 0; depth--) {
+  for (const folder of await foldersAbove(root, lockfile)) {
     for (const [name, parse] of FILES) {
-      const path = join(root, ...folders.slice(0, depth), name);
-      let info;
-      try { info = await lstat(path); } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") unreadable = true;
-        continue;
-      }
       try {
-        if (!info.isFile() || info.size > MAX_BYTES) throw new Error();
-        settings.push(parse((await readFile(path, "utf8")).replace(/^\uFEFF/, "")));
+        const content = await readSettings(join(folder, name));
+        if (content !== undefined) settings.push(parse(content));
       } catch { unreadable = true; }
     }
   }

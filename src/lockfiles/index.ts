@@ -6,14 +6,15 @@ import { Collected, LockfileError, type LockPackage } from "./common.js";
 import { parsePackageLock } from "./npm.js";
 import { parsePnpmLock } from "./pnpm.js";
 import { parsePipfileLock, parsePoetryLock, parseRequirements, parseUvLock, type Requirements } from "./python.js";
-import { npmDefaults } from "./registry.js";
+import { npmDefaults, uvUsesOtherIndex } from "./registry.js";
 import { parseYarnLock } from "./yarn.js";
 
 export interface LockfileSummary {
-  files: { path: string; packages: number; left_out: number }[];
+  /** `left_out`: packages not sent. `elsewhere`: the part of them that is not in the project itself, but comes from another registry, git or a URL. */
+  files: { path: string; packages: number; left_out: number; elsewhere: number }[];
   /** Distinct packages not sent because they do not come from the public registry. Names are not reported. */
   left_out: number;
-  /** Files that a requirements file includes but that were not checked: another name than requirements*.txt, outside the project, or unreadable. */
+  /** Files that a requirements file includes but that were not checked: outside the project, missing or unreadable. */
   includes_not_read: number;
 }
 
@@ -41,79 +42,121 @@ async function parse(root: string, path: string, content: string): Promise<Colle
   }
 }
 
-/** Included files outside the known names are opened only to see whether they set another index. */
-async function peek(root: string, path: string): Promise<Requirements | undefined> {
+/** All files together; keeps memory use bounded. */
+const MAX_TOTAL_BYTES = 60_000_000;
+class Budget {
+  private used = 0;
+  /** False when the file is not a plain file or no longer fits. */
+  async allows(path: string): Promise<boolean> {
+    const info = await stat(path);
+    if (!info.isFile() || info.size > MAX_LOCKFILE_BYTES || this.used + info.size > MAX_TOTAL_BYTES) return false;
+    this.used += info.size;
+    return true;
+  }
+}
+
+/** Read a file that a requirements file includes; undefined when it cannot be read or is outside the project. */
+async function readIncluded(root: string, path: string, budget: Budget): Promise<Requirements | undefined> {
   try {
     const real = relative(await realpath(root), await realpath(join(root, path)));
-    if (real === ".." || real.startsWith(`..${sep}`)) return undefined;
-    const info = await stat(join(root, path));
-    if (!info.isFile() || info.size > MAX_LOCKFILE_BYTES) return undefined;
+    if (real === ".." || real.startsWith(`..${sep}`) || !(await budget.allows(join(root, path)))) return undefined;
     return parseRequirements(decode(await readFile(join(root, path))));
   } catch { return undefined; }
 }
 
 const MAX_CHAIN = 500;
 
+interface Includes {
+  /** Files with, or that might have, another index somewhere in their chain of includes. */
+  tainted: Set<string>;
+  /** Included files that were not checked. */
+  unread: Set<string>;
+  /** Files read because another file includes them with -r. */
+  added: Map<string, Requirements>;
+}
+
 /**
- * An index set anywhere in a chain of includes applies to every file in that chain. A file in the chain that
- * cannot be read might set one, so it counts the same. Returns the files it touches, and those not checked.
+ * Follow -r and -c. An index set anywhere in a chain of includes applies to every file in that chain. A file in
+ * the chain that cannot be read might set one, so it counts the same.
  */
-async function otherIndexFiles(root: string, found: Map<string, Requirements>): Promise<{ tainted: Set<string>; unread: Set<string> }> {
-  const known = new Map<string, Requirements | undefined>(found), tainted = new Set<string>(), unread = new Set<string>();
+async function followIncludes(root: string, found: Map<string, Requirements>, budget: Budget): Promise<Includes> {
+  const known = new Map<string, Requirements | undefined>(found);
+  const out: Includes = { tainted: new Set(), unread: new Set(), added: new Map() };
+  /** Per file: where its includes point, each once, with the ones outside the project left out. */
+  const targets = new Map<string, { inside: Set<string>; outside: boolean }>();
+  const resolve = (path: string, file: Requirements) => {
+    let result = targets.get(path);
+    if (result) return result;
+    targets.set(path, result = { inside: new Set(), outside: false });
+    for (const include of file.includes) {
+      const target = posix.normalize(posix.join(posix.dirname(path), include.path.replaceAll("\\", "/")));
+      if (/^[a-z][a-z0-9+.-]*:/i.test(include.path) || /^[/\\]/.test(include.path) || target === ".." || target.startsWith("../")) {
+        if (out.unread.size <= MAX_CHAIN) out.unread.add(include.path);
+        result.outside = true;
+        continue;
+      }
+      result.inside.add(target);
+      if (!include.constraint) installed.add(target);
+      if (result.inside.size > MAX_CHAIN) break; // reported below
+    }
+    return result;
+  };
+  const installed = new Set<string>();
   for (const start of found.keys()) {
     const chain = new Set([start]);
     let other = false;
     for (const path of chain) { // grows while it is walked
-      if (!known.has(path)) known.set(path, await peek(root, path));
+      if (!known.has(path)) known.set(path, await readIncluded(root, path, budget));
       const file = known.get(path);
-      if (!file) unread.add(path);
-      other ||= !file || file.otherIndex;
-      for (const include of file?.includes ?? []) {
-        const target = posix.normalize(posix.join(posix.dirname(path), include.path.replaceAll("\\", "/")));
-        if (/^[a-z][a-z0-9+.-]*:/i.test(include.path) || /^[/\\]/.test(include.path) || target === ".." || target.startsWith("../")) {
-          unread.add(include.path);
-          other = true;
-          continue;
-        }
-        if (!include.constraint && !found.has(target)) unread.add(target);
-        chain.add(target);
+      if (!file) { out.unread.add(path); other = true; continue; }
+      const { inside, outside } = resolve(path, file);
+      other ||= file.otherIndex || outside;
+      for (const target of inside) chain.add(target);
+      if (chain.size > MAX_CHAIN) {
         // Too many to follow: any of them might set an index for any requirements file here.
-        if (chain.size > MAX_CHAIN) return { tainted: new Set(found.keys()), unread };
+        for (const target of chain) if (!known.get(target)) out.unread.add(target);
+        out.tainted = new Set(known.keys());
+        return out;
       }
     }
-    if (other) for (const path of chain) tainted.add(path);
+    if (other) for (const path of chain) out.tainted.add(path);
   }
-  return { tainted, unread };
+  for (const [path, file] of known) if (file && !found.has(path) && installed.has(path)) out.added.set(path, file);
+  return out;
 }
 
 export async function readLockfiles(root: string, paths: string[]): Promise<LockfileScan> {
   const out: LockfileScan = { summary: { files: [], left_out: 0, includes_not_read: 0 }, packages: [], errors: [], skipped: [] };
   const parsed: { path: string; collected: Collected }[] = [];
   const requirements = new Map<string, Requirements>();
+  const budget = new Budget();
   for (const path of paths) {
     let bytes: Buffer;
-    try { bytes = await readFile(join(root, path)); } catch { out.skipped.push({ path, reason: "file_unreadable" }); continue; }
+    try {
+      if (!(await budget.allows(join(root, path)))) { out.skipped.push({ path, reason: "lockfiles_too_large_together" }); continue; }
+      bytes = await readFile(join(root, path));
+    } catch { out.skipped.push({ path, reason: "file_unreadable" }); continue; }
     try {
       const content = decode(bytes);
-      let collected: Collected;
-      if (path.endsWith(".txt")) {
+      if (path.toLowerCase().endsWith(".txt")) {
         const file = parseRequirements(content);
         requirements.set(path, file);
-        collected = file.collected;
-      } else collected = await parse(root, path, content);
-      parsed.push({ path, collected });
-      if (collected.error) out.errors.push({ path, error: collected.error });
+        parsed.push({ path, collected: file.collected });
+      } else parsed.push({ path, collected: await parse(root, path, content) });
     } catch (e) {
       out.errors.push({ path, error: e instanceof LockfileError ? e.message : "lockfile_unreadable" });
     }
   }
-  const { tainted, unread } = await otherIndexFiles(root, requirements);
+  const { tainted, unread, added } = await followIncludes(root, requirements, budget);
+  for (const [path, file] of added) parsed.push({ path, collected: file.collected });
   const leftOut = new Set<string>();
   for (const { path, collected } of parsed) {
-    if (tainted.has(path)) for (const p of collected.packages.splice(0)) collected.leaveOut(p.ecosystem, p.name, p.version);
+    if (collected.error) out.errors.push({ path, error: collected.error });
+    const withheld = tainted.has(path) || (collected.packages[0]?.ecosystem === "pypi" && path.toLowerCase().endsWith(".txt") && await uvUsesOtherIndex(root, path));
+    if (withheld) for (const p of collected.packages.splice(0)) collected.leaveOut(p.ecosystem, p.name, p.version);
     for (const key of collected.leftOut) leftOut.add(key);
     for (const p of collected.packages) out.packages.push({ ...p, path });
-    out.summary.files.push({ path, packages: collected.packages.length, left_out: collected.leftOut.size });
+    out.summary.files.push({ path, packages: collected.packages.length, left_out: collected.leftOut.size, elsewhere: collected.leftOut.size - collected.local.size });
   }
   out.summary.left_out = leftOut.size;
   out.summary.includes_not_read = unread.size;

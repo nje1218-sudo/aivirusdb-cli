@@ -4,12 +4,12 @@
  */
 import { isLockfile } from "./discover.js";
 import { lockfileLine, lookupWarning } from "./format.js";
-import { nothingChecked, type ProjectScan } from "./scan.js";
+import { elsewhereNote, nothingChecked, type ProjectScan } from "./scan.js";
 import type { Severity } from "./engine/index.js";
 
 // https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
 function escapeData(value: string): string {
-  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]/g, " ").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 function escapeProperty(value: string): string {
   return escapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
@@ -63,10 +63,12 @@ export function strictAnnotations(scan: ProjectScan): string[] {
   return scan.incomplete.map(i => `::error title=AIVirusDB check incomplete (strict)::${escapeData(i.detail)}`);
 }
 
+const UNREAD_REASONS = new Set(["format_not_supported", "symlink_not_followed", "too_many_lockfiles", "folder_too_deep", "folder_unreadable"]);
+
 function unreadLockfiles(scan: ProjectScan): { path: string; why: string }[] {
   if (!scan.lockfiles) return [];
   return [...scan.errors.map(e => ({ path: e.path, why: e.error })), ...scan.skipped.map(s => ({ path: s.path, why: s.reason }))]
-    .filter(x => isLockfile(x.path));
+    .filter(x => isLockfile(x.path) || UNREAD_REASONS.has(x.why));
 }
 
 function cell(value: string): string {
@@ -75,7 +77,7 @@ function cell(value: string): string {
 
 /** Untrusted text as inline code: a backtick would end the code span. */
 function code(value: string): string {
-  return `\`${value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ").replace(/`/g, "'")}\``;
+  return `\`${value.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/`/g, "'")}\``;
 }
 
 export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: string, strict = false): string {
@@ -97,9 +99,9 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
     }
   }
   const files = scan.reports.filter(r => r.target_kind !== "permission_set").length;
-  const warning = lookupWarning(scan), nothing = nothingChecked(scan), unread = unreadLockfiles(scan);
+  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), unread = unreadLockfiles(scan);
   // With --lockfiles, a check mark means that the dependencies were looked up.
-  const partial = !!scan.lockfiles && (!!nothing || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
+  const partial = !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
   const lines = [
     `## AIVirusDB scan ${failed ? "❌" : warning || partial ? "⚠️" : "✅"}`,
     "",
@@ -113,6 +115,7 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
   }
   if (warning) lines.push(`> **Warning:** ${code(warning)}`, "");
   if (nothing) lines.push(`> **Warning:** ${code(nothing)}`, "");
+  if (elsewhere) lines.push(`> **Note:** ${code(elsewhere)}`, "");
   for (const { path, why } of unread) lines.push(`> **Warning:** ${code(path)} was not fully checked: ${code(why)}`, "");
   if (rows.length) lines.push("| Severity | Rule | Finding | Where |", "|---|---|---|---|", ...rows, "");
   else lines.push("No known issues found. This means no rule or advisory matched; it is not a guarantee of safety.", "");

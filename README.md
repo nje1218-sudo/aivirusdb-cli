@@ -66,16 +66,17 @@ exits `1`, and prints the reason, when any of these is true:
   a used-up monthly quota) or answered only some of them;
 - a package result is `unknown`, for example because the version is not pinned;
 - a file or folder was not read: too large, unreadable, nested too deep, a lockfile that is a symlink,
-  or over the file count limit;
-- a requirements file includes another file that was not checked: its name is not `requirements*.txt`, it
-  is outside the project, or it cannot be read;
+  a folder linked from outside the scanned folder, or over the file count or total size limit;
+- a lockfile has a format the scanner does not support: `bun.lock`, `bun.lockb`, `pdm.lock` or `pylock.toml`;
+- a requirements file includes another file that was not checked: it is outside the project, missing or
+  unreadable;
 - `--lockfiles` was given and no supported lockfile could be read;
 - a file could not be fully parsed;
 - there were more packages than one run can look up.
 
 This applies with `--fail-on none` too. Packages left out because they do not come from the public
-registry do not fail strict mode; they are counted in the output. When every package in a
-file was left out, the output warns and names the file. **So a pull request that adds one line such as
+registry do not fail strict mode; they are counted in the output. When a file has packages from another
+registry, git or a URL, the output names the file and the job summary shows ⚠️ instead of a check mark. **So a pull request that adds one line such as
 `--extra-index-url` to a requirements file stops that file from being checked, and strict mode still passes.**
 Review changes to index settings by hand.
 
@@ -109,8 +110,8 @@ jobs:
 Inputs: `path` (default `.`), `fail-on` (default `high`), `lockfiles` (default `false`),
 `strict` (default `false`), `github-scopes`, `api-key`. GitHub does not pass secrets to workflows
 triggered by pull requests from forks, so there `strict` fails when there are packages to look up.
-Output: `exit-code`. The action builds the scanner from its own source, so it does not
-download anything from npm at run time. In any other CI, run the CLI with
+Output: `exit-code`. The action builds the scanner from its own source, so it installs the
+build tools pinned in its own lockfile from npm (without running install scripts); it has no runtime dependencies. In any other CI, run the CLI with
 `--format github` (GitHub) or `--json`.
 
 ## Known-advisory lookup (optional)
@@ -126,8 +127,16 @@ npx aivirusdb scan .
 ### Lockfiles
 
 `--lockfiles` adds the packages your project installs: `package-lock.json`, `npm-shrinkwrap.json`,
-`yarn.lock`, `pnpm-lock.yaml` (lockfile versions 5 to 9), `requirements*.txt`, `poetry.lock`, `uv.lock`
-and `Pipfile.lock`. It is off by default because it sends many more package names and uses more quota.
+`yarn.lock`, `pnpm-lock.yaml` (lockfile versions 5 to 9), `*requirements*.txt`, `requirements/*.txt`,
+`poetry.lock`, `uv.lock` and `Pipfile.lock`. It is off by default because it sends many more package names and uses more quota.
+
+**Only lockfiles are compared, not what they were made from.** A dependency that is in `package.json`,
+`pyproject.toml` or `requirements.in` but not in the lockfile is not seen, and neither is a folder that has
+no lockfile. Install with a command that refuses a lockfile that is out of date: `npm ci`,
+`yarn install --immutable` (Yarn 1: `--frozen-lockfile`), `pnpm install --frozen-lockfile`,
+`uv sync --locked`. Lockfiles are searched in every folder except `node_modules` and `.git`.
+
+A lockfile written in a way its installer never writes it is reported as not checked instead of guessed at.
 
 **Quota.** One request covers up to 100 packages and uses one call. A run makes at most 10 requests
 (1,000 packages), so a project with 850 distinct packages uses 9 calls per run, and 1,000 free calls
@@ -139,19 +148,21 @@ are sent. Workspace, link, file, git and URL packages, and packages from any oth
 counted in the output but not sent. That includes public mirrors. In particular:
 
 - Where an npm, Yarn or pnpm entry names no registry, `.npmrc`, `.yarnrc`, `.yarnrc.yml` and
-  `pnpm-workspace.yaml` in the same folder or a parent folder inside the project decide. If one of them
+  `pnpm-workspace.yaml` in the same folder or a parent folder decide, up to the top of the git checkout. If one of them
   cannot be read, that lockfile is reported as not checked.
 - A requirements file that uses `--index-url`, `--extra-index-url`, `--find-links` or `--no-index` for
   anything but PyPI is left out whole, because pip may take any package from there. The same goes for
   the files it includes with `-r` or `-c`, for an option the scanner does not understand, and for an
   included file it cannot read (missing, outside the project, or a URL), because either could set an index.
+- The same goes for a requirements file when `uv.toml` or `[tool.uv]` in `pyproject.toml`, in the same folder
+  or a parent folder, names another index.
 - **Settings outside the project are not seen**: your user `.npmrc`, `pip.conf`, or variables such as
   `PIP_INDEX_URL`. If a private registry is set only there, private names in `requirements*.txt` or
   `pnpm-lock.yaml` look public and are sent. Put the registry setting in the project first.
 
 In `requirements*.txt`, only an exact `==` pin gives a version. Other lines are sent as a name without a
-version, which the API may answer with `unknown`. Files included with `-r` are not followed; they are
-checked when their own name matches.
+version, which the API may answer with `unknown`. Files included with `-r` are
+checked too, whatever their name; files named with `-c` are read for the index address only.
 
 ### What is sent
 
@@ -186,8 +197,8 @@ and detection rules written from confirmed malicious files are added to AIVirusD
   File contents are sent only when you share a file (see above).
 - Only well-known file names are read; symlinks, `node_modules`, `.git` and similar folders are
   skipped; files over 1 MB (lockfiles: 20 MB) are skipped. With `--lockfiles`, registry settings files
-  are read for the registry address only, and files named by `-r`/`-c` in a requirements file for the
-  index address only.
+  are read for the registry address only, and so are files that a requirements file names
+  with `-r` or `-c`. Registry settings are also looked for in parent folders, up to the top of the git checkout.
 - Excerpts in reports mask secret-looking values, so output is safe to keep in CI logs.
 - No runtime dependencies.
 

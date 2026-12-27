@@ -74,6 +74,21 @@ export async function lookupPackages(packages: PackageRef[], options: LookupOpti
   return result;
 }
 
+/** Far more than a full batch of answers needs. */
+const MAX_REPLY_BYTES = 10_000_000;
+
+/** The reply as JSON; stops reading, and throws, when it is too large. */
+async function readJson(response: Response): Promise<unknown> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    if (size > MAX_REPLY_BYTES) throw new Error("reply_too_large");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
 const VERDICTS = new Set(["affected", "not_known_affected", "unknown"]);
 
 async function requestBatch(url: string, packages: PackageRef[], options: LookupOptions): Promise<LookupResult> {
@@ -93,16 +108,17 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   }
   if (!response.ok) {
     let code = `api_http_${response.status}`;
-    try { const e = await response.json() as { error?: unknown }; if (typeof e.error === "string") code = e.error; } catch { /* keep status code */ }
+    try { const e = await readJson(response) as { error?: unknown }; if (typeof e.error === "string") code = e.error; } catch { /* keep status code */ }
     throw new ApiError(code);
   }
   let data: LookupResult;
-  try { data = await response.json() as LookupResult; } catch { throw new ApiError("api_response_invalid"); }
+  try { data = await readJson(response) as LookupResult; } catch { throw new ApiError("api_response_invalid"); }
   if (!data || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
   // An answer that cannot be read counts as no answer, so its package is reported as not checked.
-  data.packages = data.packages.filter(p => typeof p?.package?.name === "string" && VERDICTS.has(p.verdict)
-    && Array.isArray(p.matches) && p.matches.every(m => Array.isArray(m?.advisory_ids)));
+  data.packages = data.packages.filter(p => typeof p?.package?.name === "string" && VERDICTS.has(p.verdict) && (Array.isArray(p.matches) || p.verdict === "affected"))
+    .slice(0, packages.length);
   for (const p of data.packages) {
+    p.matches = (Array.isArray(p.matches) ? p.matches : []).filter(m => Array.isArray(m?.advisory_ids));
     // Still a finding, so it must show up and count.
     if (p.verdict === "affected" && p.matches.length === 0) p.matches = [{ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null }];
   }
