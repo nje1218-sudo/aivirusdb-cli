@@ -176,6 +176,9 @@ Plug'n'Play), are reported as
 `settings_change_what_is_installed` and fail `--strict`. So are
 `.yarnrc` lines that are not a plain key and value, and `--` options there that are not known to be harmless.
 
+Yarn 1 installs packages that its lockfile does not list, even with `--frozen-lockfile`. The scan compares `yarn.lock`
+with the `package.json` files of the project and its workspaces, and reports missing entries as `yarn_lock_incomplete`.
+
 ### What is sent
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings

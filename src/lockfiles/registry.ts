@@ -10,12 +10,13 @@ import { Collected, isObject, isPublicNpm, isPublicPypi, LockfileError, parseJso
 import { configDependencies } from "./pnpm.js";
 import { parseRequirements } from "./python.js";
 import { parseToml, TomlTable } from "./toml.js";
+import { missingEntries, workspaceManifests } from "./workspaces.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
 const MAX_BYTES = 1_000_000, MAX_TOTAL = 30_000_000;
 
 interface Registries {
-  /** Yarn then installs with `--frozen-lockfile` even when yarn.lock does not match package.json. */
+  /** Yarn then accepts any yarn.lock with `--frozen-lockfile`. */
   unfrozen?: boolean;
   fallback?: string; scopes: Map<string, string>; configDependencies?: [string, unknown][];
 }
@@ -30,9 +31,12 @@ function movesInstall(key: string, value: string): boolean {
   return ["lockfile-dir", "shared-workspace-lockfile-dir", "workspace-dir", "dir", "userconfig", "globalconfig"].includes(name);
 }
 
+const UNFROZEN = new Set(["force", "plugnplay-override"]);
+
 const movesInstallError = () => new LockfileError("settings_change_what_is_installed");
 
-function setRegistry(out: Registries, key: string, value: string): void {
+function setRegistry(out: Registries, written: string, value: string): void {
+  const key = written.replace(/\[\]$/, "");
   if (movesInstall(key, value)) throw movesInstallError();
   const scope = key.startsWith("@") && key.endsWith(":registry") ? key.slice(0, -9) : undefined;
   // Installers disagree about which of two lines counts, so one address that is not public is enough.
@@ -40,7 +44,7 @@ function setRegistry(out: Registries, key: string, value: string): void {
   const url = known === undefined || isPublicNpm(known) ? value : known;
   if (key === "registry") out.fallback = url;
   else if (scope) out.scopes.set(scope, url);
-  else if (key === "force" && value !== "false" || key === "plugnplay-override" && !["false", "0"].includes(value)) out.unfrozen = true;
+  else if (UNFROZEN.has(key) && (value !== "false" || written !== key)) out.unfrozen = true; // a list counts as true
 }
 
 const CREDENTIAL_KEY = /:(?:_authToken|_auth|_password|username|email|always-auth|certfile|keyfile)$/;
@@ -84,6 +88,7 @@ function parseYarnrc(content: string): Registries {
     const m = YARN_LINE.exec(line);
     if (!m) throw movesInstallError();
     const [key, value] = [m[1]!, m[2]!].map(t => t.replace(/^"|"$/g, "")) as [string, string];
+    if (UNFROZEN.has(key) && m[2] !== "false") out.unfrozen = true; // a quoted "false" counts as true
     const option = /^--(?:([^.]+)\.)?(.*)$/.exec(key);
     if (!option) setRegistry(out, key, value);
     else if (/^(?!install$)[a-z]+$/.test(option[1] ?? "install")) continue; // for another command
@@ -256,16 +261,13 @@ export class Settings {
     };
   }
 
-  /**
-   * The entries that the package.json next to a classic yarn.lock needs there. With `--frozen-lockfile` Yarn does not
-   * notice when an entry for `resolutions` is missing, or, with Plug'n'Play, any entry.
-   */
-  async yarnResolutions(lockfile: string): Promise<string[]> {
+  /** The entries that the project needs and a classic yarn.lock lacks: Yarn would install those packages without a word. */
+  async yarnComplete(lockfile: string, specs: Set<string>, dependencies: [string, string][]): Promise<string[]> {
+    const folder = join(this.root, posix.dirname(lockfile));
     let manifest: Json | undefined;
-    try { manifest = await this.load(join(this.root, posix.dirname(lockfile)), "package.json", parseJson); } catch { throw new LockfileError("package_json_unreadable"); }
+    try { manifest = await this.load(folder, "package.json", parseJson); } catch { throw new LockfileError("package_json_unreadable"); }
     if (isObject(manifest?.installConfig) && manifest.installConfig.pnp) throw movesInstallError();
-    const resolutions = isObject(manifest?.resolutions) ? manifest.resolutions : {};
-    return Object.entries(resolutions).map(([path, range]) => `${/(?:@[^/]+\/)?[^/]+$/.exec(path)?.[0] ?? path}@${String(range)}`);
+    return missingEntries(manifest ?? {}, await workspaceManifests(folder, manifest ?? {}), specs, dependencies);
   }
 
   /** Add the `configDependencies` that pnpm installs before the packages of this lockfile. */

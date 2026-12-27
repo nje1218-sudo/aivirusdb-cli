@@ -51,6 +51,8 @@ export class Collected {
   readonly leftOut = new Set<string>();
   /** The part of `leftOut` that is in the project itself: workspaces, links and local paths. */
   readonly local = new Set<string>();
+  /** Why the file does not say everything that gets installed. */
+  note?: string;
   private problems = 0;
   private firstProblem?: number;
 
