@@ -188,11 +188,11 @@ describe("--strict", () => {
   });
 
   it("prints no characters that hide or reorder text", async () => {
-    await put("a\u202eb\u200bc/requirements.txt", "%%%\n");
+    await put("a\u202eb\u200b\u00ad\ufe0f\u{e0041}c/requirements.txt", "%%%\n");
     for (const format of ["text", "github", "json"]) {
       const r = await run(["--lockfiles", "--format", format]);
-      expect(r.out + r.summary).toMatch(/a.{1,6}b.{1,6}c\/requirements/);
-      expect(r.out + r.summary).not.toMatch(/[\u200b\u202e]/);
+      expect(r.out + r.summary).toMatch(/a.{1,6}b.{1,40}c\/requirements/);
+      expect(r.out + r.summary).not.toMatch(/[\u200b\u202e\u00ad\u{e0041}]/u);
     }
   });
 

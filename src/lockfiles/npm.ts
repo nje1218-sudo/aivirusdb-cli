@@ -6,7 +6,8 @@ const FOLDER = "node_modules/";
 
 /** `resolved` decides; without it the entry is a bundled copy (same origin as its parent) or uses the default registry. */
 function isPublic(resolved: string | undefined, name: string, parent: boolean | undefined, npmDefault: NpmDefault): boolean {
-  if (resolved) return isPublicNpm(resolved);
+  // npm replaces the public host in `resolved` by the registry that the project sets.
+  if (resolved) return isPublicNpm(resolved) && npmDefault(name);
   return parent !== false && npmDefault(name);
 }
 
@@ -18,7 +19,15 @@ export function parsePackageLock(content: string, npmDefault: NpmDefault): Colle
     parseV2(data.packages, lines, npmDefault, out);
     // Version 1 files, and files whose list is empty, are read from `dependencies`.
     const empty = Object.keys(data.packages).every(path => path === "");
-    if (isObject(data.dependencies) && (empty || data.lockfileVersion === 1)) parseV1(data.dependencies, lines, npmDefault, out);
+    if (isObject(data.dependencies)) {
+      if (empty || data.lockfileVersion === 1) parseV1(data.dependencies, lines, npmDefault, out);
+      else {
+        // Version 2 has both lists, and npm 6 installs from this one: add what only it names.
+        const old = new Collected(), known = new Set(out.packages.map(p => `${p.name}@${p.version}`));
+        parseV1(data.dependencies, lines, npmDefault, old);
+        for (const p of old.packages) if (!known.has(`${p.name}@${p.version}`)) out.packages.push(p);
+      }
+    }
     return out;
   }
   if (![undefined, 1, 2, 3].includes(data.lockfileVersion as number)) throw new LockfileError("lockfile_version_unsupported");

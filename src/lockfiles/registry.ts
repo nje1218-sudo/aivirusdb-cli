@@ -5,14 +5,16 @@
  * Only the registry addresses are used; tokens are never kept or printed.
  */
 import { lstat, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { isPublicNpm, isPublicPypi, LockfileError, type NpmDefault } from "./common.js";
+import { dirname, join, relative, sep } from "node:path";
+import { Collected, isObject, isPublicNpm, isPublicPypi, LockfileError, parseJson, type Json, type NpmDefault } from "./common.js";
+import { configDependencies } from "./pnpm.js";
+import { parseRequirements } from "./python.js";
 import { parseToml, TomlTable } from "./toml.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
 const MAX_BYTES = 1_000_000;
 
-interface Registries { fallback?: string; scopes: Map<string, string> }
+interface Registries { fallback?: string; scopes: Map<string, string>; configDependencies?: [string, unknown][] }
 
 /** `registry=URL` and `@scope:registry=URL`; the classic .yarnrc has a space instead of `=`. */
 function parseRc(content: string): Registries {
@@ -32,6 +34,7 @@ function parseRc(content: string): Registries {
 function parseYarnYaml(content: string): Registries {
   const out: Registries = { scopes: new Map() };
   for (const doc of parseYaml(content)) {
+    if ((doc.str("lockfileFilename") ?? "yarn.lock") !== "yarn.lock") throw new LockfileError("lockfile_renamed");
     out.fallback = doc.str("npmRegistryServer") ?? out.fallback;
     for (const [scope, settings] of doc.map("npmScopes") ?? []) {
       const url = settings instanceof YamlMap ? settings.str("npmRegistryServer") : undefined;
@@ -49,6 +52,7 @@ function parsePnpmWorkspace(content: string): Registries {
       if (typeof url !== "string") continue;
       if (scope === "default") out.fallback = url; else out.scopes.set(scope, url);
     }
+    (out.configDependencies ??= []).push(...(doc.map("configDependencies") ?? []));
   }
   return out;
 }
@@ -83,20 +87,23 @@ async function readSettings(path: string): Promise<string | undefined> {
   return (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
 }
 
-/** Whether uv settings near a requirements file name an index other than PyPI, or cannot be read. */
-export async function uvUsesOtherIndex(root: string, file: string): Promise<boolean> {
-  for (const folder of await foldersAbove(root, file)) {
-    for (const name of ["uv.toml", "pyproject.toml"]) {
-      let content: string | undefined;
-      try {
-        content = await readSettings(join(folder, name));
-        if (content === undefined || (name === "pyproject.toml" && !/\buv\b|\\/.test(content))) continue;
-        const top = parseToml(content), uv = name === "uv.toml" ? top : top.table("tool")?.table("uv");
-        for (const table of [uv, uv?.table("pip")]) if (table && otherIndex(table)) return true;
-      } catch { return true; }
-    }
+/** What uv settings in one file say about `uv pip install -r`. */
+interface UvSettings {
+  otherIndex: boolean;
+  /** Exact versions and addresses that uv installs instead of the ones in a requirements file. */
+  overrides: string[];
+}
+
+function parseUvSettings(content: string, name: string): UvSettings {
+  const out: UvSettings = { otherIndex: false, overrides: [] };
+  if (name === "pyproject.toml" && !/\buv\b|\\/.test(content)) return out;
+  const top = parseToml(content), uv = name === "uv.toml" ? top : top.table("tool")?.table("uv");
+  out.otherIndex = [uv, uv?.table("pip")].some(table => table !== undefined && otherIndex(table));
+  for (const key of ["override-dependencies", "constraint-dependencies"]) {
+    const list = uv?.get(key);
+    for (const item of Array.isArray(list) ? list : []) if (typeof item === "string") out.overrides.push(item.replace(/\s+/g, " "));
   }
-  return false;
+  return out;
 }
 
 function otherIndex(uv: TomlTable): boolean {
@@ -106,28 +113,98 @@ function otherIndex(uv: TomlTable): boolean {
   return uv.has("find-links") || uv.get("no-index") === "true" || urls.some(u => typeof u !== "string" || !isPublicPypi(u));
 }
 
-/**
- * Decide, for packages whose lockfile entry names no registry, whether they come
- * from the public one. Any settings file that points elsewhere wins. A settings
- * file that cannot be read makes the question unanswerable, which is an error.
- */
-export async function npmDefaults(root: string, lockfile: string): Promise<NpmDefault> {
-  const settings: Registries[] = [];
-  let unreadable = false;
-  for (const folder of await foldersAbove(root, lockfile)) {
-    for (const [name, parse] of FILES) {
-      try {
-        const content = await readSettings(join(folder, name));
-        if (content !== undefined) settings.push(parse(content));
-      } catch { unreadable = true; }
+/** The exact versions and addresses among the overrides; a range does not say what gets installed. */
+function overridden(uv: UvSettings): Collected {
+  const { collected } = parseRequirements(uv.overrides.join("\n")), out = new Collected();
+  for (const { line, ...p } of collected.packages) {
+    if (!p.version) continue;
+    if (uv.otherIndex) out.leaveOut("pypi", p.name, p.version); else out.add(p);
+  }
+  for (const key of collected.leftOut) out.leftOut.add(key);
+  return out;
+}
+
+/** The settings files of one project. Each is read and parsed once, however many lockfiles it applies to. */
+export class Settings {
+  private readonly parsed = new Map<string, Promise<unknown>>();
+  /** Packages that settings files install besides the lockfiles, by the path of the settings file. */
+  readonly packages = new Map<string, Collected>();
+  private readonly installed = new Set<string>();
+
+  constructor(private readonly root: string) {}
+
+  /** The parsed file, undefined when there is none; throws when it cannot be read. */
+  private load<T>(folder: string, name: string, parse: (content: string, name: string) => T): Promise<T | undefined> {
+    const path = join(folder, name);
+    let result = this.parsed.get(path) as Promise<T | undefined> | undefined;
+    if (!result) {
+      result = readSettings(path).then(content => content === undefined ? undefined : parse(content, name));
+      this.parsed.set(path, result);
+    }
+    return result;
+  }
+
+  /** Read what one settings file installs, once. */
+  private async install(folder: string, name: string, read: (path: string) => Collected | Promise<Collected>): Promise<void> {
+    const path = relative(this.root, join(folder, name)).split(sep).join("/");
+    if (this.installed.has(path)) return;
+    this.installed.add(path);
+    const collected = await read(path);
+    if (collected.packages.length || collected.leftOut.size || collected.error) this.packages.set(path, collected);
+  }
+
+  /**
+   * Decide whether npm packages come from the public registry. Any settings file that points elsewhere wins.
+   * A settings file that cannot be read makes the question unanswerable, which is an error.
+   */
+  async npmDefault(lockfile: string): Promise<NpmDefault> {
+    const settings: Registries[] = [];
+    let unreadable = false;
+    for (const folder of await foldersAbove(this.root, lockfile)) {
+      for (const [name, parse] of FILES) {
+        try {
+          const found = await this.load(folder, name, parse);
+          if (found) settings.push(found);
+        } catch { unreadable = true; }
+      }
+    }
+    if (unreadable) throw new LockfileError("registry_settings_unreadable");
+    return name => {
+      const scope = name.startsWith("@") ? name.split("/")[0]! : "";
+      const urls = settings.map(s => s.scopes.get(scope) ?? s.fallback).filter(u => u !== undefined);
+      // JSR packages are served from npm.jsr.io unless a setting says otherwise.
+      if (scope === "@jsr" && urls.length === 0) return false;
+      return urls.every(isPublicNpm);
+    };
+  }
+
+  /** Add the `configDependencies` that pnpm installs before the packages of this lockfile. */
+  async pnpm(lockfile: string): Promise<void> {
+    // The settings around the file itself decide where its packages come from.
+    const read = (entries: [string, unknown][]) => async (path: string) =>
+      configDependencies(entries, await this.npmDefault(path.startsWith("../") ? "" : path));
+    for (const folder of await foldersAbove(this.root, lockfile)) {
+      const workspace = await this.load(folder, "pnpm-workspace.yaml", parsePnpmWorkspace);
+      if (workspace?.configDependencies?.length) await this.install(folder, "pnpm-workspace.yaml", read(workspace.configDependencies));
+      let manifest: Json | undefined;
+      try { manifest = await this.load(folder, "package.json", parseJson); } catch { throw new LockfileError("pnpm_settings_unreadable"); }
+      const pnpm = manifest?.pnpm;
+      if (isObject(pnpm) && isObject(pnpm.configDependencies)) await this.install(folder, "package.json", read(Object.entries(pnpm.configDependencies)));
     }
   }
-  return name => {
-    if (unreadable) throw new LockfileError("registry_settings_unreadable");
-    const scope = name.startsWith("@") ? name.split("/")[0]! : "";
-    const urls = settings.map(s => s.scopes.get(scope) ?? s.fallback).filter(u => u !== undefined);
-    // JSR packages are served from npm.jsr.io unless a setting says otherwise.
-    if (scope === "@jsr" && urls.length === 0) return false;
-    return urls.every(isPublicNpm);
-  };
+
+  /** Whether uv takes packages of this requirements file from an index other than PyPI, or might. Adds what it overrides. */
+  async uvUsesOtherIndex(file: string): Promise<boolean> {
+    let other = false;
+    for (const folder of await foldersAbove(this.root, file)) {
+      for (const name of ["uv.toml", "pyproject.toml"]) {
+        try {
+          const uv = await this.load(folder, name, parseUvSettings);
+          other ||= uv?.otherIndex === true;
+          if (uv?.overrides.length) await this.install(folder, name, () => overridden(uv));
+        } catch { other = true; }
+      }
+    }
+    return other;
+  }
 }

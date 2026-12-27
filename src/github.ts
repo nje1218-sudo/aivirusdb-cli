@@ -6,11 +6,12 @@ import { actionLines, actionsHeading, omittedNote, orderedActions, sources, vers
 import { isLockfile } from "./discover.js";
 import { lockfileLine, lookupWarning } from "./format.js";
 import { elsewhereNote, nothingChecked, type ProjectScan } from "./scan.js";
+import { oneLine, visible } from "./text.js";
 import type { Severity } from "./engine/index.js";
 
 // https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
 function escapeData(value: string): string {
-  return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  return visible(value).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 function escapeProperty(value: string): string {
   return escapeData(value).replace(/:/g, "%3A").replace(/,/g, "%2C");
@@ -79,7 +80,7 @@ function cell(value: string): string {
 
 /** Untrusted text as inline code: a backtick would end the code span. */
 function code(value: string): string {
-  return `\`${value.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/`/g, "'")}\``;
+  return `\`${oneLine(value).replace(/`/g, "'")}\``;
 }
 
 const MAX_STEP_PACKAGES = 50;

@@ -49,10 +49,10 @@ const LOCK_NAMES = new Set([
   "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Pipfile.lock",
 ]);
 
-/** True for the lockfiles that --lockfiles reads, by file name. */
+/** True for the lockfiles that --lockfiles reads, by file name. pnpm merges `pnpm-lock.<branch>.yaml` files when told to. */
 export function isLockfile(relPath: string): boolean {
   const name = relPath.slice(relPath.lastIndexOf("/") + 1);
-  return LOCK_NAMES.has(name) || isRequirements(relPath);
+  return LOCK_NAMES.has(name) || /^pnpm-lock\..+\.yaml$/.test(name) || isRequirements(relPath);
 }
 
 /** `*requirements*.txt` in any case, or any `.txt` in a folder named `requirements`. */

@@ -127,14 +127,16 @@ npx aivirusdb scan .
 ### Lockfiles
 
 `--lockfiles` adds the packages your project installs: `package-lock.json`, `npm-shrinkwrap.json`,
-`yarn.lock`, `pnpm-lock.yaml` (lockfile versions 5 to 9), `*requirements*.txt`, `requirements/*.txt`,
+`yarn.lock`, `pnpm-lock.yaml` (lockfile versions 5 to 9; also
+`pnpm-lock.<branch>.yaml` and the `configDependencies` in pnpm settings), `*requirements*.txt`, `requirements/*.txt`,
 `poetry.lock`, `uv.lock` and `Pipfile.lock`. It is off by default because it sends many more package names and uses more quota.
 
 **Only lockfiles are compared, not what they were made from.** A dependency that is in `package.json`,
 `pyproject.toml` or `requirements.in` but not in the lockfile is not seen, and neither is a folder that has
 no lockfile. Install with a command that refuses a lockfile that is out of date: `npm ci`,
 `yarn install --immutable` (Yarn 1: `--frozen-lockfile`), `pnpm install --frozen-lockfile`,
-`uv sync --locked`. Lockfiles are searched in every folder except `node_modules` and `.git`.
+`uv sync --locked`. Code in the project that an
+installer runs, such as install scripts and `.pnpmfile.cjs`, is not looked at. Lockfiles are searched in every folder except `node_modules` and `.git`.
 
 A lockfile written in a way its installer never writes it is reported as not checked instead of guessed at.
 
@@ -161,8 +163,10 @@ counted in the output but not sent. That includes public mirrors. In particular:
   `pnpm-lock.yaml` look public and are sent. Put the registry setting in the project first.
 
 In `requirements*.txt`, only an exact `==` pin gives a version. Other lines are sent as a name without a
-version, which the API may answer with `unknown`. Files included with `-r` are
-checked too, whatever their name; files named with `-c` are read for the index address only.
+version, which the API may answer with `unknown`. Files included with `-r` and `-c` are
+checked too, whatever their name, and so are exact versions in `override-dependencies` and
+`constraint-dependencies` of nearby uv settings. A requirements file that declares an encoding other than UTF-8
+is reported as not checked.
 
 ### What to do about a result
 

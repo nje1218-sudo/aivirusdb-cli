@@ -1,11 +1,9 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
 import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
+import { oneLine } from "./text.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
-
-/** Paths and package names are untrusted: keep each report line on one line, so none can start a new one, and drop characters that are invisible or reorder text. */
-const oneLine = (line: string) => line.replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ");
 
 /** Shown when a lookup started but did not finish; null when it finished or no key is set. */
 export function lookupWarning(scan: ProjectScan): string | null {
