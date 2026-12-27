@@ -84,6 +84,8 @@ const FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
 function covers(range: string, version: string): boolean {
   const r = /^\s*([~^]|>=|=)?\s*v?(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?\s*$/.exec(range), v = /^v?(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?$/.exec(version);
   if (/^\s*\*?\s*$/.test(range)) return !!v && !v[4];
+  const partial = /^\s*(\d+)(?:\.(\d+))?(?:\.[x*]){0,2}\s*$/.exec(range); // 1, 1.x, 1.2, 1.2.x
+  if (partial && v && !v[4]) return partial[1] === v[1] && (partial[2] === undefined || partial[2] === v[2]);
   if (!r || !v) return false;
   const want = r.slice(2, 5).map(Number), have = v.slice(1, 4).map(Number);
   if (v[4]) return range.replace(/^[\s~^>=]*v?/, "").trim() === version.replace(/^v/, "");

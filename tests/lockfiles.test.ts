@@ -897,7 +897,7 @@ describe("ways to install something that the main file does not show", () => {
       await put("yarn.lock", lock());
       await put("package.json", JSON.stringify({ workspaces: { packages: ["pkgs/*", "tools/**"] }, dependencies: { good: "^1.0.0" } }));
       await put("pkgs/a/package.json", JSON.stringify({ name: "a", version: "1.2.3", devDependencies: { b: "^2.0.0-beta.1", l: "link:../l" } }));
-      await put("tools/x/y/package.json", JSON.stringify({ name: "b", version: "2.1.0", optionalDependencies: { a: "^1.0.0" } }));
+      await put("tools/x/y/package.json", JSON.stringify({ name: "b", version: "2.1.0", optionalDependencies: { a: "^1.0.0" }, dependencies: { a: "1.x" }, devDependencies: { a: "1.2" } }));
       await put("elsewhere/package.json", JSON.stringify({ name: "c", version: "1.0.0", dependencies: { d: "1" } }));
       expect(await errors()).toEqual([]);
       await put("tools/x/y/package.json", JSON.stringify({ name: "b", version: "1.1.0", dependencies: { a: "~1.0.0", c: "1.0.0" } }));
