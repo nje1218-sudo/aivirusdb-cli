@@ -136,7 +136,7 @@ describe("--strict", () => {
     ["a file that does not parse", () => put("mcp.json", "{"), undefined, KEY, /mcp\.json \(mcp_config_not_json\)/],
     ["a lockfile that does not parse", () => put("uv.lock", "version ="), undefined, KEY, /uv\.lock \(lockfile_toml_invalid \(line 1\)\)/],
     ["a folder nested too deep", () => put(`${"d/".repeat(13)}SKILL.md`, "x"), undefined, KEY, /\(folder_too_deep\)/],
-    ["a name the API would refuse", () => put("mcp.json", MCP.replace("a@1.0.0", "a".repeat(215))), undefined, KEY, /no_valid_packages/],
+    ["a name the API would refuse", () => put("mcp.json", MCP.replace("a@1.0.0", "a".repeat(215))), undefined, KEY, /1 part\(s\) of MCP configs could not be checked: mcp\.json#a/],
   ];
   it.each(cases)("fails on %s and says so; the same run passes without it", async (_name, setup, reply, key, reason) => {
     await setup();

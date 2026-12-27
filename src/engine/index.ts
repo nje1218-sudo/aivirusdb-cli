@@ -6,18 +6,22 @@
  * It does not look packages up either; it returns them for the API to check
  * against the advisory database.
  */
+import { readLaunch } from "./launch.js";
 import { excerpt, looksLikeSecretLiteral, redact } from "./redact.js";
 import { PERMISSION_RULES } from "./rules/permissions.js";
 import { TEXT_RULES } from "./rules/text.js";
-import type { Finding, PackageRef, ScanReport, Severity, TargetKind, Verdict } from "./types.js";
+import type { Finding, NotCompared, PackageRef, ScanReport, Severity, TargetKind, Verdict } from "./types.js";
 
 export * from "./types.js";
 export { hasCredentialLiteral, redact } from "./redact.js";
 export { PERMISSION_RULES, GITHUB_SCOPES_DOC } from "./rules/permissions.js";
 export { TEXT_RULES } from "./rules/text.js";
 
-export const RULES_VERSION = "2026-11-18.1";
+export const RULES_VERSION = "2026-12-27.1";
 const MAX_INPUT_BYTES = 1_000_000;
+/** More servers than any real config has. A file over the limit is refused, not cut. */
+export const MAX_MCP_SERVERS = 200;
+const MAX_FINDINGS = 50;
 
 const SEVERITY_SCORE: Record<Severity, number> = { critical: 90, high: 70, medium: 40, low: 15 };
 
@@ -43,34 +47,53 @@ function guard(text: string): void {
   if (new TextEncoder().encode(text).length > MAX_INPUT_BYTES) throw new RangeError("input_too_large");
 }
 
-async function report(kind: TargetKind, input: string, findings: Finding[], packages: PackageRef[] = []): Promise<ScanReport> {
+async function report(kind: TargetKind, input: string, findings: Finding[], packages: PackageRef[] = [], notCompared: NotCompared[] = []): Promise<ScanReport> {
   return {
     schema_version: "aivdb-scan-v1",
     rules_version: RULES_VERSION,
     target_kind: kind,
     fingerprint_sha256: await fingerprint(input),
     ...scoreFindings(findings),
-    findings,
+    findings: findings.length > MAX_FINDINGS
+      ? [...findings].sort((a, b) => SEVERITY_SCORE[b.severity] - SEVERITY_SCORE[a.severity]).slice(0, MAX_FINDINGS) : findings,
     packages,
+    ...(findings.length > MAX_FINDINGS ? { omitted_findings: findings.length - MAX_FINDINGS } : {}),
+    ...(notCompared.length ? { not_compared: notCompared } : {}),
   };
+}
+
+/** Lines as a shell reads them: a trailing `\\` or `|` continues on the next line. */
+function logicalLines(content: string): { line: number; text: string }[] {
+  const out: { line: number; text: string }[] = [];
+  let parts: string[] = [], start = 1;
+  content.split(/\r\n?|\n/).forEach((raw, i, all) => {
+    if (!parts.length) start = i + 1;
+    const last = i === all.length - 1;
+    if (!last && raw.endsWith("\\")) { parts.push(raw.slice(0, -1)); return; }
+    if (!last && /[^|\s][ \t]{0,8}\|[ \t]{0,8}$/.test(raw.slice(-20)) && !raw.trimStart().startsWith("|")) { parts.push(raw); return; }
+    out.push({ line: start, text: [...parts, raw].join("") });
+    parts = [];
+  });
+  return out;
 }
 
 /** Scan an Agent Skill file, project rule file, prompt template or workflow script. */
 export async function scanSkillFile(path: string, content: string): Promise<ScanReport> {
   guard(content);
   const findings: Finding[] = [];
-  const lines = content.split(/\r\n?|\n/);
+  const lines = logicalLines(content);
+  // Prose wraps: rules about wording read a paragraph as one text. A blank line still ends it.
+  const prose = content.replace(/\r\n?/g, "\n").replace(/\n(?=[ \t]*\n)/g, "\n\u0000");
   for (const rule of TEXT_RULES) {
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i] ?? "";
-      if (rule.patterns.some((p) => p.test(line))) {
-        findings.push({
-          rule_id: rule.id, severity: rule.severity, title: rule.title, detail: rule.detail,
-          location: path, line: i + 1, excerpt: excerpt(line), owasp_asi: rule.owasp_asi, references: [],
-        });
-        break; // one finding per rule per file keeps reports readable
-      }
-    }
+    const add = (line: number, text: string) => findings.push({
+      rule_id: rule.id, severity: rule.severity, title: rule.title, detail: rule.detail,
+      location: path, line, excerpt: excerpt(text), owasp_asi: rule.owasp_asi, references: [],
+    });
+    // One finding per rule per file keeps reports readable.
+    const hit = lines.find(({ text }) => text !== "" && rule.patterns.some((p) => p.test(text)));
+    if (hit) { add(hit.line, hit.text); continue; }
+    const wrapped = rule.wraps ? rule.patterns.map((p) => (p instanceof RegExp ? p.exec(prose) : null)).find(Boolean) : null;
+    if (wrapped) add(prose.slice(0, wrapped.index).split("\n").length, wrapped[0].replace(/\s+/g, " "));
   }
   return report("skill_file", content, findings);
 }
@@ -79,100 +102,144 @@ interface McpServerEntry {
   command?: unknown;
   args?: unknown;
   env?: unknown;
+  environment?: unknown;
   url?: unknown;
+  serverUrl?: unknown;
+  httpUrl?: unknown;
 }
 
-const NPM_RUNNERS = new Set(["npx", "bunx", "pnpx"]);
-const PY_RUNNERS = new Set(["uvx", "pipx"]);
-
-function parseNpmSpec(spec: string): { name: string; version?: string } {
-  const at = spec.startsWith("@") ? spec.indexOf("@", 1) : spec.indexOf("@");
-  if (at <= 0) return { name: spec };
-  const version = spec.slice(at + 1);
-  return { name: spec.slice(0, at), version: version && version !== "latest" ? version : undefined };
-}
-
-function parsePySpec(spec: string): { name: string; version?: string } {
-  const match = /^([A-Za-z0-9._-]+)(?:==([A-Za-z0-9._+-]+))?$/.exec(spec);
-  return match ? { name: match[1] ?? spec, version: match[2] } : { name: spec };
-}
-
-function firstPackageArg(args: string[]): string | undefined {
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i] ?? "";
-    if (arg === "--from" || arg === "-p" || arg === "--package") return args[i + 1];
-    if (!arg.startsWith("-")) return arg;
+/** JSON with comments and trailing commas, which VS Code, Cursor and Zed accept. */
+function parseConfig(content: string): unknown {
+  const text = content.replace(/^\ufeff/, "");
+  try { return JSON.parse(text); } catch { /* try again without comments */ }
+  const out: string[] = [];
+  let comma = -1; // where the last comma is, while only spaces and comments follow it
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      const from = i;
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
+      out.push(text.slice(from, i + 1)); comma = -1;
+    } else if (ch === "/" && text[i + 1] === "/") {
+      while (i + 1 < text.length && text[i + 1] !== "\n") i++;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1; out.push(" ");
+    } else {
+      if ((ch === "]" || ch === "}") && comma >= 0) out[comma] = "";
+      if (!/\s/.test(ch)) comma = ch === "," ? out.length : -1;
+      out.push(ch);
+    }
   }
-  return undefined;
+  try { return JSON.parse(out.join("")); } catch { throw new SyntaxError("mcp_config_not_json"); }
 }
+
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+const looksLikeServer = (value: unknown) => isObject(value)
+  && ["command", "url", "serverUrl", "httpUrl"].some((key) => typeof value[key] === "string" || (key === "command" && !!value[key]));
 
 /**
- * Scan an MCP client config (the `mcpServers` / `servers` object used by
- * Claude Desktop, Cursor, VS Code and similar clients).
+ * Every server map in the file. Clients use different names and places, and one file can hold several:
+ * `mcpServers` (Claude Desktop, Cursor), `servers` (VS Code), `mcp.servers` (VS Code settings), `context_servers`
+ * (Zed), `mcp` (OpenCode), `projects.*.mcpServers` (~/.claude.json), or the servers at the top level (plugins).
  */
+function serverMaps(root: unknown): { prefix: string; servers: Record<string, unknown> }[] {
+  if (!isObject(root)) return [];
+  const maps: { prefix: string; servers: Record<string, unknown> }[] = [];
+  const add = (prefix: string, value: unknown) => {
+    if (value === undefined || value === null) return;
+    if (!isObject(value)) throw new SyntaxError("mcp_config_shape_invalid");
+    maps.push({ prefix, servers: value });
+  };
+  for (const key of ["mcpServers", "servers", "mcp_servers", "context_servers", "mcp.servers", "amp.mcpServers"]) add("", root[key]);
+  if (isObject(root.mcp)) {
+    if (root.mcp.servers !== undefined || root.mcp.mcpServers !== undefined) { add("", root.mcp.servers); add("", root.mcp.mcpServers); }
+    else if (Object.values(root.mcp).some(looksLikeServer)) add("", root.mcp);
+  }
+  if (isObject(root.projects)) {
+    for (const [project, value] of Object.entries(root.projects)) if (isObject(value)) add(`${project}:`, value.mcpServers);
+  }
+  if (!maps.length && Object.values(root).some(looksLikeServer)) add("", root);
+  return maps;
+}
+
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((a): a is string => typeof a === "string") : []);
+
+/** Program and arguments: `command` can be a string, the whole command as a list (OpenCode) or an object (Zed). */
+function commandLine(server: McpServerEntry): string[] {
+  const { command } = server;
+  if (Array.isArray(command)) return [...strings(command), ...strings(server.args)];
+  if (isObject(command)) return typeof command.path === "string" ? [command.path, ...strings(command.args)] : [];
+  return typeof command === "string" && command.trim() ? [command.trim(), ...strings(server.args)] : [];
+}
+
+/** Scan an MCP client config. See `serverMaps` for the shapes it reads. */
 export async function scanMcpConfig(path: string, content: string): Promise<ScanReport> {
   guard(content);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(content);
-  } catch {
-    throw new SyntaxError("mcp_config_not_json");
-  }
-  const root = (parsed ?? {}) as Record<string, unknown>;
-  const servers = (root.mcpServers ?? root.servers ?? {}) as Record<string, McpServerEntry>;
-  if (typeof servers !== "object" || Array.isArray(servers)) throw new SyntaxError("mcp_config_shape_invalid");
+  const parsed = parseConfig(content), maps = serverMaps(parsed);
+  if (maps.reduce((n, m) => n + Object.keys(m.servers).length, 0) > MAX_MCP_SERVERS) throw new RangeError("too_many_mcp_servers");
 
   const findings: Finding[] = [];
   const packages: PackageRef[] = [];
-  for (const [name, server] of Object.entries(servers)) {
-    if (!server || typeof server !== "object") continue;
+  const notCompared: NotCompared[] = [];
+  const unread = (location: string, reason: "PACKAGE_UNIDENTIFIED" | "NO_SERVERS_FOUND", detail: string, shown?: string) => {
+    notCompared.push({ location, reason });
+    findings.push({
+      rule_id: "MCP009", severity: "low", title: "Part of the MCP config could not be checked", detail,
+      location, ...(shown ? { excerpt: excerpt(shown) } : {}), owasp_asi: ["ASI04"], references: [],
+    });
+  };
+  if (!maps.length && !(isObject(parsed) && Object.keys(parsed).length === 0)) {
+    unread(path, "NO_SERVERS_FOUND", "No MCP server list was found in this file, so nothing in it was checked. Send the part that holds the servers, for example `mcpServers`.");
+  }
+  for (const [name, entry] of maps.flatMap((m) => Object.entries(m.servers).map(([key, value]) => [m.prefix + key, value] as const))) {
     const where = `${path}#${name}`;
-    const command = typeof server.command === "string" ? server.command.trim() : "";
-    const args = Array.isArray(server.args) ? server.args.filter((a): a is string => typeof a === "string") : [];
-    const base = command.split(/[\\/]/).pop() ?? command;
+    if (!isObject(entry)) { unread(where, "PACKAGE_UNIDENTIFIED", "This entry is not an MCP server definition we can read, so it was not checked."); continue; }
+    const server = entry as McpServerEntry;
+    const [program, ...args] = commandLine(server), shown = [program, ...args].join(" ");
+    const env = isObject(server.env) ? server.env : isObject(server.environment) ? server.environment
+      : isObject(server.command) && isObject(server.command.env) ? server.command.env : undefined;
+    const url = [server.url, server.serverUrl, server.httpUrl].find((u): u is string => typeof u === "string");
 
-    if (NPM_RUNNERS.has(base) || PY_RUNNERS.has(base)) {
-      const spec = firstPackageArg(args);
-      if (spec) {
-        const ecosystem = NPM_RUNNERS.has(base) ? "npm" : "pypi";
-        const { name: pkg, version } = ecosystem === "npm" ? parseNpmSpec(spec) : parsePySpec(spec);
-        packages.push({ ecosystem, name: pkg, version, source: where });
-        if (!version) {
+    if (program !== undefined) {
+      const launch = readLaunch(program, args, env);
+      for (const { pinned, ...pkg } of launch.packages) {
+        packages.push({ ecosystem: pkg.ecosystem, name: pkg.name, version: pkg.version, source: where, ...(pkg.other_registry ? { other_registry: true } : {}) });
+        if (!pinned && pkg.ecosystem !== "docker") {
           findings.push({
             rule_id: "MCP001", severity: "medium", title: "MCP server package is not pinned",
-            detail: `\`${pkg}\` is started without an exact version, so every launch can pull a new release. ` +
+            detail: `\`${pkg.name}\` is started without an exact version, so every launch can pull a new release. ` +
               "An unpinned server can change behaviour after you approved it (rug pull).",
-            location: where, excerpt: excerpt(`${command} ${args.join(" ")}`),
+            location: where, excerpt: excerpt(shown),
             owasp_asi: ["ASI04"], references: [],
           });
         }
       }
-    } else if (base === "docker" && args.includes("run")) {
-      const image = args.slice(args.indexOf("run") + 1).find((a) => !a.startsWith("-") && !a.includes("="));
-      if (image) {
-        const [repo, tag] = image.split("@")[0]?.split(":") ?? [image];
-        packages.push({ ecosystem: "docker", name: repo ?? image, version: image.includes("@sha256:") ? image.split("@")[1] : tag, source: where });
+      if (launch.unidentified) {
+        unread(where, "PACKAGE_UNIDENTIFIED", "This server starts or installs a package whose name or version we could not read, for example from a URL, a git address, "
+          + "a requirements file or a variable. That package was not compared with any advisory or malicious-package list.", shown);
+      } else if (!launch.packages.length) notCompared.push({ location: where, reason: "LOCAL_COMMAND" });
+      if (launch.inline) {
+        findings.push({
+          rule_id: "MCP004", severity: "high", title: "MCP server is an inline command",
+          detail: "The server runs code written in the config instead of a named package. Packages it starts are checked when we can read them, but the command itself must be reviewed.",
+          location: where, excerpt: excerpt(shown), owasp_asi: ["ASI04", "ASI05"], references: [],
+        });
       }
-    }
+    } else if (url !== undefined) notCompared.push({ location: where, reason: "REMOTE_SERVER" });
+    else unread(where, "PACKAGE_UNIDENTIFIED", "This server has no command or URL we can read, so it was not checked.");
 
-    if (["sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "pwsh"].includes(base) && args.some((a) => /^-(?:c|Command|command)$|^\/c$/.test(a))) {
-      findings.push({
-        rule_id: "MCP004", severity: "high", title: "MCP server is an inline shell command",
-        detail: "The server runs an arbitrary shell command line instead of a named package, so nothing can be checked against advisories and the command itself must be reviewed.",
-        location: where, excerpt: excerpt(`${command} ${args.join(" ")}`), owasp_asi: ["ASI04", "ASI05"], references: [],
-      });
-    }
-
-    if (typeof server.url === "string" && /^http:\/\//i.test(server.url) && !/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(server.url)) {
+    if (url !== undefined && /^http:\/\//i.test(url) && !/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(url)) {
       findings.push({
         rule_id: "MCP003", severity: "high", title: "Remote MCP server over plain HTTP",
         detail: "Tool calls and results travel unencrypted, so anyone on the path can read or alter them.",
-        location: where, excerpt: excerpt(server.url), owasp_asi: ["ASI07"], references: [],
+        location: where, excerpt: excerpt(url), owasp_asi: ["ASI07"], references: [],
       });
     }
 
-    if (server.env && typeof server.env === "object") {
-      const literal = Object.entries(server.env as Record<string, unknown>)
+    if (env) {
+      const literal = Object.entries(env)
         .filter(([, v]) => typeof v === "string" && looksLikeSecretLiteral(v))
         .map(([k]) => k);
       if (literal.length > 0) {
@@ -185,13 +252,13 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
       }
     }
   }
-  return report("mcp_config", content, findings, packages);
+  return report("mcp_config", content, findings, packages, notCompared);
 }
 
 /** Score a set of scopes granted to an agent for one provider. */
 export async function scanPermissions(provider: string, scopes: string[], location = provider): Promise<ScanReport> {
   if (!Array.isArray(scopes) || scopes.some((s) => typeof s !== "string")) throw new TypeError("scopes_must_be_strings");
-  const granted = new Set(scopes.map((s) => s.trim().toLowerCase()));
+  const granted = new Set(scopes.flatMap((s) => s.toLowerCase().split(/[\s,]+/)).filter(Boolean));
   const matched = PERMISSION_RULES.filter((r) => r.provider === provider && r.requires_all.every((s) => granted.has(s)));
   // A broader rule (more required scopes) explains the narrower one it contains; keep only the most specific.
   const specific = matched.filter((rule) => !matched.some((other) =>

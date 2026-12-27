@@ -25,7 +25,7 @@ export interface Handling {
 
 const MAX_ACTIONS = 10, MAX_VERSIONS = 20, MAX_SOURCES = 5, MAX_TEXT = 1000, MAX_VERSION = 200, MAX_URL = 500;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
-const safeUrl = (v: unknown): v is string => typeof v === "string" && v.length <= MAX_URL && /^https:\/\/[^\s()<>|`"'\\[\]]+$/.test(v);
+export const safeUrl = (v: unknown): v is string => typeof v === "string" && v.length <= MAX_URL && /^https:\/\/[^\s()<>|`"'\\[\]]+$/.test(v);
 
 const shorten = (s: string) => (s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}…` : s);
 

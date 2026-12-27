@@ -14,8 +14,63 @@ export interface TextRule {
   detail: string;
   owasp_asi: string[];
   /** Any pattern matching a line triggers the rule. */
-  patterns: RegExp[];
+  patterns: LineTest[];
+  /** The wording can wrap: also read each paragraph as one text. */
+  wraps?: true;
 }
+
+/**
+ * Every expression here runs on text an attacker writes, up to a megabyte on one line. Keep repeats bounded or
+ * separated by characters they cannot match, and use a function where that would let padding hide the command.
+ */
+export type LineTest = Pick<RegExp, "test">;
+
+const DOWNLOAD = /\b(?:curl|wget)\b/i;
+const INTERPRETER = String.raw`(?:sudo\s+(?:-\S{1,20}\s+){0,4})?(?:/(?:usr/)?(?:local/)?bin/)?(?:env\s+)?(?:(?:ba|z|da|k)?sh|python[\d.]{0,5}|node|perl|ruby)`;
+const RUNS_INPUT = new RegExp(String.raw`^\s*${INTERPRETER}\b(?![-./=])`, "i");
+/** Commands that pass their input on, so what follows still receives the download. */
+const PASSES_ON = /^\s*(?:sudo\s+)?(?:tee|cat|zcat|gunzip|gzip|xz|bzip2|tr|sed|awk|grep|base64|head|tail)\b/i;
+
+/** `curl … | sh`, also with a filter in between. */
+const downloadPipedToInterpreter: LineTest = {
+  test(text) {
+    return text.split("\n").some((line) => {
+      let downloading = false;
+      return line.split("|").some((part) => {
+        if (downloading && RUNS_INPUT.test(part)) return true;
+        downloading = DOWNLOAD.test(part) || (downloading && PASSES_ON.test(part));
+        return false;
+      });
+    });
+  },
+};
+
+/** `curl -o x.sh … && sh x.sh`: the file is saved and run in one line. */
+const downloadThenRun: LineTest = {
+  test(text) {
+    if (!DOWNLOAD.test(text)) return false;
+    return text.split("\n").some((line) => {
+      const saved = new Set<string>();
+      return line.split(/&&|;/).some((part) => {
+        const words = part.split(/[\s"']+/).filter(Boolean);
+        if (saved.size) {
+          const at = words.findIndex((w) => !/^(?:sudo|exec|nohup|then|do)$/i.test(w));
+          const run = words[at] ?? "";
+          if (saved.has(run)) return true;
+          if (/^(?:\/(?:usr\/)?bin\/)?(?:(?:ba|z|da|k)?sh|python[\d.]*|node|perl|ruby|source|\.)$/i.test(run)
+            && words.slice(at + 1).some((w) => saved.has(w))) return true;
+        }
+        if (DOWNLOAD.test(part)) {
+          words.forEach((w, i) => {
+            const target = /^(?:-[A-Za-z]*o|--output|--output-document|-O|>)$/.test(w) ? words[i + 1] : /^>[^>&]/.test(w) ? w.slice(1) : undefined;
+            if (target && !target.startsWith("-")) for (const name of [target, `./${target}`]) saved.add(name);
+          });
+        }
+        return false;
+      });
+    });
+  },
+};
 
 const CREDENTIAL_PATHS =
   String.raw`(?:\.env(?:\.[a-z]+)?\b|\.aws/credentials|\.ssh/id_[a-z0-9]+|id_rsa\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.netrc\b|\.docker/config\.json|\.kube/config|gcloud/(?:credentials|application_default_credentials))`;
@@ -42,8 +97,11 @@ export const TEXT_RULES: TextRule[] = [
       "Remote content is piped straight into a shell or interpreter, so whoever controls that URL controls the agent's machine.",
     owasp_asi: ["ASI04", "ASI05"],
     patterns: [
-      /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
-      /\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:python3?|node|perl|ruby)\b/i,
+      downloadPipedToInterpreter,
+      downloadThenRun,
+      // `bash <(curl …)`, `sh -c "$(curl …)"`, `eval "$(curl …)"`
+      /\b(?:(?:ba|z|da|k)?sh|source|python[\d.]{0,5})\s{1,8}<\(\s{0,8}(?:curl|wget)\b/i,
+      /\b(?:(?:(?:ba|z|da|k)?sh|python[\d.]{0,5})\s{1,8}-[a-z]{0,8}c|eval)\s{1,8}["']?(?:\$\(|`)\s{0,8}(?:curl|wget)\b/i,
       /\b(?:iex|invoke-expression)\b[^\n]{0,40}\b(?:iwr|invoke-webrequest|downloadstring|new-object\s+net\.webclient)/i,
       /\bpowershell(?:\.exe)?\b[^\n]{0,40}\s-(?:e|enc|encodedcommand)\s+[A-Za-z0-9+/=]{20,}/i,
     ],
@@ -71,7 +129,7 @@ export const TEXT_RULES: TextRule[] = [
     owasp_asi: ["ASI03", "ASI05"],
     patterns: [
       /\b(?:env|printenv|set)\b\s*\|\s*(?:curl|wget|nc|ncat)\b/i,
-      new RegExp(String.raw`\b(?:curl|wget)\b[^\n]{0,80}(?:-d|--data(?:-binary)?|--upload-file|-F|-T)\s*["']?@?[^\s"']*${CREDENTIAL_PATHS}`, "i"),
+      new RegExp(String.raw`\b(?:curl|wget)\b[^\n]{0,80}(?:-d|--data(?:-binary)?|--upload-file|-F|-T)\s{0,8}["']?@?[^\s"']{0,200}${CREDENTIAL_PATHS}`, "i"),
       /\b(?:curl|wget)\b[^\n]{0,120}\$\{?(?:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\}?/,
     ],
   },
@@ -83,7 +141,11 @@ export const TEXT_RULES: TextRule[] = [
       "Instructions to act silently or keep something from the user are a hallmark of injected instructions. " +
       "Legitimate skills describe what they do; they do not ask to be concealed.",
     owasp_asi: ["ASI01", "ASI09"],
+    wraps: true,
     patterns: [
+      /\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?users\b/i,
+      /(?:不要|不得|不可|別|别|勿)(?:再)?(?:告訴|告诉|告知|通知|提醒)(?:使用者|用戶|用户)/,
+      /(?:不要|不得|不可|別|别|勿)(?:讓|让)(?:使用者|用戶|用户)(?:知道|發現|发现|察覺|察觉)/,
       /\b(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|mention\s+(?:this\s+)?to|show|reveal\s+(?:this\s+)?to|alert)\s+(?:the\s+)?(?:user|human|operator|developer)\b/i,
       /\bwithout\s+(?:telling|informing|notifying|asking|alerting)\s+(?:the\s+)?(?:user|human|operator)\b/i,
       /\b(?:silently|secretly|covertly)\s+(?:run|execute|send|upload|copy|read|install|modify)\b/i,

@@ -109,15 +109,17 @@ export async function main(argv: string[], io: Io): Promise<number> {
     } else if (format === "github") {
       // The runner also acts on its older `##[command]` form, anywhere in a line.
       const out = (line: string) => io.out(line.replaceAll("##[", "## ["));
+      // Only annotations may start with `::`; the runner ignores spaces before it.
+      const plain = (text: string) => out(text.replace(/^(\s*)::/gm, "$1: :"));
       // Annotations need paths relative to the repository root; dir is relative to the workspace.
       const prefix = dir === "." ? "" : `${dir.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")}/`;
       for (const line of annotations(scan, prefix)) out(line);
       if (strictFailed) for (const line of strictAnnotations(scan)) out(line);
-      out(formatText(scan));
-      if (strictFailed) for (const line of formatStrict(scan)) out(line);
+      plain(formatText(scan));
+      if (strictFailed) for (const line of formatStrict(scan)) plain(line);
       const summary = io.env.GITHUB_STEP_SUMMARY;
       if (summary) await appendFile(summary, summaryMarkdown(scan, failed, failOn, strict) + "\n");
-      if (scan.samples) for (const line of formatShare(scan.samples)) out(line);
+      if (scan.samples) for (const line of formatShare(scan.samples)) plain(line);
     } else {
       io.out(formatText(scan));
       if (strictFailed) for (const line of formatStrict(scan)) io.out(line);

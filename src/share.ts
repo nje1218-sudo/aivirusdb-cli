@@ -10,7 +10,8 @@
  */
 import { basename } from "node:path";
 import { hasCredentialLiteral, type ScanReport } from "./engine/index.js";
-import { ApiError, DEFAULT_API_URL, KEY_PATTERN, type Fetch } from "./api.js";
+import { ApiError, DEFAULT_API_URL, errorCode, KEY_PATTERN, readJson, type Fetch } from "./api.js";
+import { oneLine } from "./text.js";
 
 export const SAMPLE_TERMS_URL = "https://www.aivirusdb.com/terms/#samples";
 export const MAX_SAMPLE_BYTES = 262_144;
@@ -29,10 +30,13 @@ export function samplesUrl(apiUrl?: string): string {
   return new URL("samples", apiUrl ?? DEFAULT_API_URL).href;
 }
 
+/** `https://user:password@host`; a variable or a placeholder is not a password. */
+const URL_PASSWORD = /:\/\/[^\s/@:"'`<>]{0,200}:[^\s/@$<{"'`][^\s/@"'`<>]{3,500}@/;
+
 /** Why a file must not be sent, or null when it may be offered. */
 export function blockReason(c: Candidate): string | null {
   if (new TextEncoder().encode(c.content).length > MAX_SAMPLE_BYTES) return "file_too_large";
-  if (hasCredentialLiteral(c.content) || c.report.findings.some(f => f.rule_id === "MCP002")) return "contains_credential";
+  if (hasCredentialLiteral(c.content) || URL_PASSWORD.test(c.content) || c.report.findings.some(f => f.rule_id === "MCP002")) return "contains_credential";
   return null;
 }
 
@@ -54,10 +58,10 @@ export async function submitSample(c: Candidate, options: { apiKey: string; apiU
   } catch {
     throw new ApiError("api_unreachable");
   }
-  let data: { id?: unknown; duplicate?: unknown; error?: unknown } = {};
-  try { data = await response.json() as typeof data; } catch { /* handled below */ }
-  if (!response.ok) throw new ApiError(typeof data.error === "string" ? data.error : `api_http_${response.status}`);
-  if (typeof data.id !== "string") throw new ApiError("api_response_invalid");
+  let data = null as { id?: unknown; duplicate?: unknown } | null;
+  try { data = await readJson(response) as typeof data; } catch { /* handled below */ }
+  if (!response.ok) throw new ApiError(errorCode(data) ?? `api_http_${response.status}`);
+  if (typeof data?.id !== "string") throw new ApiError("api_response_invalid");
   return { id: data.id, duplicate: data.duplicate === true };
 }
 
@@ -84,7 +88,7 @@ export async function shareFlagged(candidates: Candidate[], options: {
     options.say?.(`Terms: ${SAMPLE_TERMS_URL}`);
   }
   for (const c of eligible) {
-    if (options.ask && !/^\s*y(es)?\s*$/i.test(await options.ask(`Send ${c.path}? [y/N] `))) {
+    if (options.ask && !/^\s*y(es)?\s*$/i.test(await options.ask(oneLine(`Send ${c.path}? [y/N] `)))) {
       results.push({ path: c.path, status: "declined" });
       continue;
     }
@@ -107,5 +111,5 @@ export function formatShare(results: ShareResult[]): string[] {
     if (r.status === "declined") return `· not shared ${r.path}`;
     if (r.status === "not_sent" && r.reason === "contains_credential") return `! not shared ${r.path}: it looks like it contains a credential; remove it and try again`;
     return `! not shared ${r.path}: ${r.reason}`;
-  });
+  }).map(oneLine);
 }

@@ -5,7 +5,7 @@
  * findings never leave the machine here; sharing a whole file is a separate,
  * explicit step (see share.ts).
  */
-import { readHandling, type Handling } from "./actions.js";
+import { readHandling, safeUrl, type Handling } from "./actions.js";
 import type { PackageRef } from "./engine/index.js";
 
 export const DEFAULT_API_URL = "https://www.aivirusdb.com/v1/check";
@@ -78,8 +78,13 @@ export async function lookupPackages(packages: PackageRef[], options: LookupOpti
 /** Far more than a full batch of answers needs. */
 const MAX_REPLY_BYTES = 10_000_000;
 
+/** The error code in a reply, when it is one. */
+export function errorCode(reply: unknown): string | undefined {
+  return isObject(reply) && typeof reply.error === "string" && /^[\w.:-]{1,100}$/.test(reply.error) ? reply.error : undefined;
+}
+
 /** The reply as JSON; stops reading, and throws, when it is too large. */
-async function readJson(response: Response): Promise<unknown> {
+export async function readJson(response: Response): Promise<unknown> {
   const chunks: Uint8Array[] = [];
   let size = 0;
   for await (const chunk of response.body ?? []) {
@@ -109,20 +114,42 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   }
   if (!response.ok) {
     let code = `api_http_${response.status}`;
-    try { const e = await readJson(response) as { error?: unknown }; if (typeof e.error === "string") code = e.error; } catch { /* keep status code */ }
+    try { code = errorCode(await readJson(response)) ?? code; } catch { /* keep status code */ }
     throw new ApiError(code);
   }
-  let data: LookupResult;
-  try { data = await readJson(response) as LookupResult; } catch { throw new ApiError("api_response_invalid"); }
-  if (!data || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
-  // An answer that cannot be read counts as no answer, so its package is reported as not checked.
-  data.packages = data.packages.filter(p => typeof p?.package?.name === "string" && VERDICTS.has(p.verdict) && (Array.isArray(p.matches) || p.verdict === "affected"))
-    .slice(0, packages.length)
-    .map(({ recommended_action, actions, ...p }) => ({ ...p, ...readHandling({ recommended_action, actions }) }));
-  for (const p of data.packages) {
-    p.matches = (Array.isArray(p.matches) ? p.matches : []).filter(m => Array.isArray(m?.advisory_ids));
-    // Still a finding, so it must show up and count.
-    if (p.verdict === "affected" && p.matches.length === 0) p.matches = [{ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null }];
-  }
-  return data;
+  let data: unknown;
+  try { data = await readJson(response); } catch { throw new ApiError("api_response_invalid"); }
+  if (!isObject(data) || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
+  const { usage, dataset } = data;
+  return {
+    packages: data.packages.slice(0, packages.length).map(readResult).filter(p => p !== undefined),
+    ...(isObject(usage) && Number.isFinite(usage.calls) && Number.isFinite(usage.quota)
+      ? { usage: { period: str(usage.period, 20) ?? "", calls: usage.calls as number, quota: usage.quota as number } } : {}),
+    ...(isObject(dataset) && Number.isFinite(dataset.records) ? { dataset: { records: dataset.records as number, observed_at: str(dataset.observed_at, 40) ?? null } } : {}),
+  };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown, max: number): string | undefined => typeof v === "string" && v !== "" ? v.slice(0, max) : undefined;
+const SEVERITIES = new Set(["low", "medium", "high", "critical"]);
+
+/** One answer with only the fields this version knows. Undefined when it cannot be read: its package then counts as not checked. */
+function readResult(raw: unknown): PackageResult | undefined {
+  if (!isObject(raw) || !isObject(raw.package) || typeof raw.package.name !== "string" || !VERDICTS.has(raw.verdict as string)) return undefined;
+  if (!Array.isArray(raw.matches) && raw.verdict !== "affected") return undefined;
+  const { ecosystem, name, version, source } = raw.package;
+  const matches = (Array.isArray(raw.matches) ? raw.matches : []).filter(isObject).map(m => ({
+    id: str(m.id, 200) ?? "no-id", ...(str(m.title, 500) ? { title: str(m.title, 500) } : {}),
+    advisory_ids: (Array.isArray(m.advisory_ids) ? m.advisory_ids : []).map(id => str(id, 200)).filter(id => id !== undefined).slice(0, 50),
+    // Without a known severity a match counts as high.
+    ...(SEVERITIES.has(m.severity as string) ? { severity: m.severity as string } : {}),
+    evidence_url: safeUrl(m.evidence_url) ? m.evidence_url : null,
+  }));
+  // Still a finding, so it must show up and count.
+  if (raw.verdict === "affected" && matches.length === 0) matches.push({ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null });
+  return {
+    package: { ecosystem: str(ecosystem, 40) ?? "", name, ...(typeof version === "string" ? { version } : {}), ...(typeof source === "string" ? { source } : {}) },
+    verdict: raw.verdict as PackageResult["verdict"], ...(str(raw.reason, 200) ? { reason: str(raw.reason, 200) } : {}),
+    risk_score: Number.isFinite(raw.risk_score) ? raw.risk_score as number : 0, matches, ...readHandling(raw),
+  };
 }

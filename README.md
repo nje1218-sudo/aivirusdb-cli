@@ -3,7 +3,8 @@
 Pre-flight security scan for AI agent projects. One command checks the parts of
 a project that an agent trusts without asking:
 
-- **MCP server configs**: `mcp.json`, `.mcp.json`, `.vscode/mcp.json`, `claude_desktop_config.json`
+- **MCP server configs**: `mcp.json`, `.mcp.json`, `.vscode/mcp.json`, `claude_desktop_config.json`,
+  and the MCP servers in `.claude.json`, `opencode.json` and the settings of VS Code, Zed and Gemini CLI
 - **Agent Skills and rule files**: `SKILL.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`,
   `.cursor/rules/*.mdc`, `.claude/commands/*.md`, `.claude/agents/*.md`, `AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`, `copilot-instructions.md`, `.github/prompts/*.prompt.md`
@@ -21,7 +22,8 @@ npx aivirusdb scan .
 | `MCP001` | medium | MCP server package started without an exact version (can change after you approved it) |
 | `MCP002` | high | Credentials written inline in an MCP config |
 | `MCP003` | high | Remote MCP server over plain HTTP |
-| `MCP004` | high | MCP server that is an inline shell command |
+| `MCP004` | high | MCP server that is code written in the config (`bash -c`, `python -c`, `node -e`) |
+| `MCP009` | low | Part of an MCP config could not be checked, for example a package started from a URL or a git address |
 | `SKL001` | high | Instructions to read local credential files (`.env`, cloud/SSH keys, registry tokens) |
 | `SKL002` | critical | Download-and-execute of remote code |
 | `SKL003` | critical | Reverse-shell patterns |
@@ -72,6 +74,7 @@ exits `1`, and prints the reason, when any of these is true:
   unreadable;
 - `--lockfiles` was given and no supported lockfile could be read;
 - a file could not be fully parsed;
+- part of an MCP config could not be checked (`MCP009`);
 - there were more packages than one run can look up.
 
 This applies with `--fail-on none` too. Packages left out because they do not come from the public
@@ -180,6 +183,9 @@ Steps are suggestions based on the records that were compared. They do not chang
 neither is a statement that a version is safe.
 
 ### What is sent
+
+Packages that an MCP config takes from another registry are counted and not sent. MCP servers that run a local
+program or are reached by URL have no package to look up; the output says how many there are.
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings
 and paths stay on your machine unless you choose to share a flagged file (below). Without a key the
