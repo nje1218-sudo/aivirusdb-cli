@@ -136,7 +136,9 @@ npx aivirusdb scan .
 no lockfile. Install with a command that refuses a lockfile that is out of date: `npm ci`,
 `yarn install --immutable` (Yarn 1: `--frozen-lockfile`), `pnpm install --frozen-lockfile`,
 `uv sync --locked`. Code in the project that an
-installer runs, such as install scripts and `.pnpmfile.cjs`, is not looked at. Lockfiles are searched in every folder except `node_modules` and `.git`.
+installer runs, such as install scripts, `.pnpmfile.cjs`, `yarnPath` and the packages in `[build-system] requires`, is not
+looked at. A requirements file is checked as written: packages it needs but does not list are not seen, so
+compile it first. Lockfiles are searched in every folder except `node_modules` and `.git`.
 
 A lockfile written in a way its installer never writes it is reported as not checked instead of guessed at.
 
@@ -165,8 +167,12 @@ counted in the output but not sent. That includes public mirrors. In particular:
 In `requirements*.txt`, only an exact `==` pin gives a version. Other lines are sent as a name without a
 version, which the API may answer with `unknown`. Files included with `-r` and `-c` are
 checked too, whatever their name, and so are exact versions in `override-dependencies` and
-`constraint-dependencies` of nearby uv settings. A requirements file that declares an encoding other than UTF-8
-is reported as not checked.
+`constraint-dependencies` of nearby uv settings. A requirements file that declares an encoding other than UTF-8,
+or an include written with a backslash, is reported as not checked.
+
+Installer settings that point to another lockfile or folder, or rewrite package addresses (for example
+`lockfile-dir`, `lockfileFilename`, `--cwd` in `.yarnrc`, `replace-registry-host=always`), are reported as
+`settings_change_what_is_installed` and fail `--strict`.
 
 ### What to do about a result
 

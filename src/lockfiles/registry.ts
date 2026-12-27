@@ -5,16 +5,27 @@
  * Only the registry addresses are used; tokens are never kept or printed.
  */
 import { lstat, readFile } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, join, posix, relative, sep } from "node:path";
 import { Collected, isObject, isPublicNpm, isPublicPypi, LockfileError, parseJson, type Json, type NpmDefault } from "./common.js";
 import { configDependencies } from "./pnpm.js";
 import { parseRequirements } from "./python.js";
 import { parseToml, TomlTable } from "./toml.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
-const MAX_BYTES = 1_000_000;
+const MAX_BYTES = 1_000_000, MAX_TOTAL = 30_000_000;
 
 interface Registries { fallback?: string; scopes: Map<string, string>; configDependencies?: [string, unknown][] }
+
+/**
+ * Settings that make the installer use another lockfile, folder or settings file, or rewrite package addresses.
+ * The scanner does not follow them: it reports that the check is incomplete.
+ */
+function movesInstall(key: string, value: string): boolean {
+  if (key.startsWith("--")) return /(?:^--|\.)(?:cwd|registry|use-yarnrc)$/.test(key); // .yarnrc: options for every command
+  const name = key.replace(/\[\]$/, "").replace(/[A-Z]/g, c => `-${c.toLowerCase()}`);
+  if (name === "replace-registry-host") return !["never", "npmjs"].includes(value);
+  return ["lockfile-dir", "shared-workspace-lockfile-dir", "workspace-dir", "dir", "userconfig", "globalconfig"].includes(name);
+}
 
 /** `registry=URL` and `@scope:registry=URL`; the classic .yarnrc has a space instead of `=`. */
 function parseRc(content: string): Registries {
@@ -25,6 +36,8 @@ function parseRc(content: string): Registries {
     const cut = line.search(/[=\s]/);
     if (cut < 0 || line.startsWith("#") || line.startsWith(";")) continue;
     const key = unquote(line.slice(0, cut)), value = unquote(line.slice(cut).trimStart().replace(/^=/, ""));
+    // Keys written with escapes or variables could be any of the ones below.
+    if (/[\\$]/.test(key) || movesInstall(key, value)) throw new LockfileError("settings_change_what_is_installed");
     if (key === "registry") out.fallback = value;
     else if (key.startsWith("@") && key.endsWith(":registry")) out.scopes.set(key.slice(0, -9), value);
   }
@@ -34,7 +47,7 @@ function parseRc(content: string): Registries {
 function parseYarnYaml(content: string): Registries {
   const out: Registries = { scopes: new Map() };
   for (const doc of parseYaml(content)) {
-    if ((doc.str("lockfileFilename") ?? "yarn.lock") !== "yarn.lock") throw new LockfileError("lockfile_renamed");
+    if ((doc.str("lockfileFilename") ?? "yarn.lock") !== "yarn.lock") throw new LockfileError("settings_change_what_is_installed");
     out.fallback = doc.str("npmRegistryServer") ?? out.fallback;
     for (const [scope, settings] of doc.map("npmScopes") ?? []) {
       const url = settings instanceof YamlMap ? settings.str("npmRegistryServer") : undefined;
@@ -47,6 +60,7 @@ function parseYarnYaml(content: string): Registries {
 function parsePnpmWorkspace(content: string): Registries {
   const out: Registries = { scopes: new Map() };
   for (const doc of parseYaml(content)) {
+    if (doc.has("lockfileDir")) throw new LockfileError("settings_change_what_is_installed");
     out.fallback = doc.str("registry") ?? out.fallback;
     for (const [scope, url] of doc.map("registries") ?? []) {
       if (typeof url !== "string") continue;
@@ -57,6 +71,7 @@ function parsePnpmWorkspace(content: string): Registries {
   return out;
 }
 
+const UV_FILES = ["uv.toml", "pyproject.toml"];
 const FILES: [string, (content: string) => Registries][] = [
   [".npmrc", parseRc], [".yarnrc", parseRc], [".yarnrc.yml", parseYarnYaml], ["pnpm-workspace.yaml", parsePnpmWorkspace],
 ];
@@ -90,19 +105,23 @@ async function readSettings(path: string): Promise<string | undefined> {
 /** What uv settings in one file say about `uv pip install -r`. */
 interface UvSettings {
   otherIndex: boolean;
-  /** Exact versions and addresses that uv installs instead of the ones in a requirements file. */
+  /** What uv installs instead of the versions in a requirements file. */
   overrides: string[];
+  /** Limits for packages that something else asks for. */
+  constraints: string[];
 }
 
 function parseUvSettings(content: string, name: string): UvSettings {
-  const out: UvSettings = { otherIndex: false, overrides: [] };
+  const out: UvSettings = { otherIndex: false, overrides: [], constraints: [] };
   if (name === "pyproject.toml" && !/\buv\b|\\/.test(content)) return out;
   const top = parseToml(content), uv = name === "uv.toml" ? top : top.table("tool")?.table("uv");
   out.otherIndex = [uv, uv?.table("pip")].some(table => table !== undefined && otherIndex(table));
-  for (const key of ["override-dependencies", "constraint-dependencies"]) {
+  const strings = (key: string) => {
     const list = uv?.get(key);
-    for (const item of Array.isArray(list) ? list : []) if (typeof item === "string") out.overrides.push(item.replace(/\s+/g, " "));
-  }
+    return (Array.isArray(list) ? list : []).filter(i => typeof i === "string").map(i => i.replace(/\s+/g, " "));
+  };
+  out.overrides = strings("override-dependencies");
+  out.constraints = strings("constraint-dependencies");
   return out;
 }
 
@@ -113,14 +132,18 @@ function otherIndex(uv: TomlTable): boolean {
   return uv.has("find-links") || uv.get("no-index") === "true" || urls.some(u => typeof u !== "string" || !isPublicPypi(u));
 }
 
-/** The exact versions and addresses among the overrides; a range does not say what gets installed. */
-function overridden(uv: UvSettings): Collected {
-  const { collected } = parseRequirements(uv.overrides.join("\n")), out = new Collected();
-  for (const { line, ...p } of collected.packages) {
-    if (!p.version) continue;
-    if (uv.otherIndex) out.leaveOut("pypi", p.name, p.version); else out.add(p);
+/** What the overrides and constraints install. With `withhold`, they might come from another index and are only counted. */
+function overridden(uv: UvSettings, withhold: boolean): Collected {
+  const out = new Collected();
+  for (const [list, ranges] of [[uv.overrides, true], [uv.constraints, false]] as const) {
+    const { collected } = parseRequirements(list.join("\n"));
+    for (const { line, ...p } of collected.packages) {
+      if (!p.version && !ranges) continue; // a limit alone installs nothing
+      if (withhold) out.leaveOut("pypi", p.name, p.version); else out.add(p);
+    }
+    for (const key of collected.leftOut) out.leftOut.add(key);
+    if (collected.error) out.problem();
   }
-  for (const key of collected.leftOut) out.leftOut.add(key);
   return out;
 }
 
@@ -130,6 +153,7 @@ export class Settings {
   /** Packages that settings files install besides the lockfiles, by the path of the settings file. */
   readonly packages = new Map<string, Collected>();
   private readonly installed = new Set<string>();
+  private read = 0;
 
   constructor(private readonly root: string) {}
 
@@ -138,7 +162,12 @@ export class Settings {
     const path = join(folder, name);
     let result = this.parsed.get(path) as Promise<T | undefined> | undefined;
     if (!result) {
-      result = readSettings(path).then(content => content === undefined ? undefined : parse(content, name));
+      result = readSettings(path).then(content => {
+        if (content === undefined) return undefined;
+        this.read += content.length;
+        if (this.read > MAX_TOTAL) throw new LockfileError("settings_too_large_together");
+        return parse(content, name);
+      });
       this.parsed.set(path, result);
     }
     return result;
@@ -193,18 +222,39 @@ export class Settings {
     }
   }
 
-  /** Whether uv takes packages of this requirements file from an index other than PyPI, or might. Adds what it overrides. */
+  /** Whether uv takes packages of this requirements file from an index other than PyPI, or might. */
   async uvUsesOtherIndex(file: string): Promise<boolean> {
-    let other = false;
     for (const folder of await foldersAbove(this.root, file)) {
-      for (const name of ["uv.toml", "pyproject.toml"]) {
-        try {
-          const uv = await this.load(folder, name, parseUvSettings);
-          other ||= uv?.otherIndex === true;
-          if (uv?.overrides.length) await this.install(folder, name, () => overridden(uv));
-        } catch { other = true; }
+      for (const name of UV_FILES) {
+        try { if ((await this.load(folder, name, parseUvSettings))?.otherIndex) return true; } catch { return true; }
       }
     }
-    return other;
+    return false;
+  }
+
+  /**
+   * Add what uv settings override in requirements files. uv reads the settings of the folder it is started in,
+   * so every settings file in the project counts, and the ones above it.
+   */
+  async uvOverrides(files: string[], withhold: boolean): Promise<void> {
+    const places = [...files.filter(f => UV_FILES.includes(posix.basename(f))).map(f => [join(this.root, posix.dirname(f)), posix.basename(f)] as const),
+      ...(await foldersAbove(this.root, "")).flatMap(folder => UV_FILES.map(name => [folder, name] as const))];
+    for (const [folder, name] of places) {
+      let uv: UvSettings | undefined;
+      try { uv = await this.load(folder, name, parseUvSettings); } catch { continue; } // counted as another index
+      if (uv && (uv.overrides.length || uv.constraints.length)) await this.install(folder, name, () => overridden(uv, withhold || uv.otherIndex));
+    }
+  }
+
+  /** Why this settings file keeps the scan from knowing what gets installed; undefined when it does not. */
+  async problem(file: string): Promise<string | undefined> {
+    const known = FILES.find(([name]) => name === posix.basename(file));
+    if (!known) return undefined;
+    try { await this.load(join(this.root, posix.dirname(file)), known[0], known[1]); return undefined; } catch (e) {
+      return e instanceof LockfileError ? e.message : "registry_settings_unreadable";
+    }
   }
 }
+
+/** Files that can change what gets installed, by name. */
+export const isSettingsFile = (name: string): boolean => UV_FILES.includes(name) || FILES.some(([known]) => known === name);
