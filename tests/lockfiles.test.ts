@@ -833,7 +833,7 @@ describe("ways to install something that the main file does not show", () => {
     [".yarnrc.yml", "lockfileFilename: deps.lock\n"], [".npmrc", "lockfile-dir=node_modules/lk\n"], [".npmrc", "\"lockfile\\u002ddir\"=x\n"], [".npmrc", "replace-registry-host=always\n"],
     [".yarnrc", `--cwd "node_modules/sub"\n`], [".yarnrc", `"--install.cwd" x\n`], ["pnpm-workspace.yaml", "lockfileDir: node_modules/lk\n"],
     [".yarnrc", "foo bar\r--cwd node_modules/x\n"], [".yarnrc", `--cwd: "node_modules/x"\n`], [".yarnrc", `foo, --cwd "node_modules/x"\n`],
-    [".yarnrc", "--install.no-lockfile true\n"], [".yarnrc", `--mutex "--cwd"\n`], [".yarnrc", `foo:\n  bar x\n`], [".yarnrc.yml", "lockfileFilename: [a]\n"],
+    [".yarnrc", "--install.no-lockfile true\n"], [".yarnrc", "--install.force true\n"], [".yarnrc", "--install.audit true\n"], [".yarnrc", "--install.enable-pnp true\n"], [".yarnrc", "--install.skip-integrity-check true\n"], [".yarnrc", `--mutex "--cwd"\n`], [".yarnrc", `foo:\n  bar x\n`], [".yarnrc.yml", "lockfileFilename: [a]\n"],
     [".yarnrc", "a 1--install.no-lockfile:true\n"], [".yarnrc", "a true--install.no-lockfile:true\n"], [".yarnrc", "true--cwd x\n"],
     [".yarnrc", `--install.emoji "\\u002d-no-lockfile"\n`], [".yarnrc", "--*.no-lockfile true\n"], [".npmrc", `'"lockfile-dir"'=node_modules/lk\n`], [".npmrc", `'["lockfile-dir"]'=x\n`],
     [".npmrc", "foo=bar\rlockfile-dir=node_modules/x\n"], [".npmrc", "lockfile-dir;x=node_modules/x\n"], [".npmrc", "lockfileDir = x\n"], [".npmrc", "lockfile-dir\n"], [".npmrc", "[a]\nregistry=https://registry.npmjs.org\n"],
@@ -863,12 +863,36 @@ describe("ways to install something that the main file does not show", () => {
 
   it("accepts ordinary installer settings", async () => {
     await put(".npmrc", "engine-strict=true\nsave-exact=true\n//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n${HOST}:_authToken=x\npublic-hoist-pattern[]=*x*\nreplace-registry-host=never\n");
-    await put(".yarnrc", `# yarn lockfile v1\n\n\nregistry "https://registry.yarnpkg.com"\nlastUpdateCheck 1600000000000\nyarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n--add.exact true\n--install.audit true\n--scripts-prepend-node-path true\nnetwork-timeout 600000\n`);
+    await put(".yarnrc", `# yarn lockfile v1\n\n\nregistry "https://registry.yarnpkg.com"\nlastUpdateCheck 1600000000000\nyarn-path ".yarn/yarn.js"\n--install.pure-lockfile true\n--add.exact true\n--scripts-prepend-node-path true\nnetwork-timeout 600000\n`);
     await put(".yarnrc.yml", "nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn.cjs\n");
     await put("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
     await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));
     const scan = await read();
     expect([scan.errors, scan.ids]).toEqual([[], ["npm:good@1.0.0"]]);
+  });
+
+  it.each([[".yarnrc", "force true\n"], [".npmrc", "force=true\n"], [".npmrc", "plugnplay-override=1\n"], ["package.json", `{"installConfig":{"pnp":true}}`]])("does not trust a yarn.lock when %s has %j", async (file, content) => {
+    await put(file, content);
+    await put("yarn.lock", `# yarn lockfile v1\n\n\ngood@^1.0.0:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/good/-/good-1.0.0.tgz#0"\n`);
+    await put("app/package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));
+    const scan = await read();
+    expect([scan.errors, scan.ids]).toEqual([[{ path: "yarn.lock", error: "settings_change_what_is_installed" }], ["npm:good@1.0.0"]]);
+  });
+
+  it("reports a yarn.lock without the entries for resolutions, which Yarn installs without a word", async () => {
+    const entry = (specs: string, version: string) => `${specs}:\n  version "${version}"\n  resolved "https://registry.yarnpkg.com/good/-/good-${version}.tgz#0"\n\n`;
+    await put("package.json", JSON.stringify({ dependencies: { good: "^1.0.0" }, resolutions: { "**/@s/a/good": "6.6.6" } }));
+    await put("yarn.lock", `# yarn lockfile v1\n\n\n${entry("good@^1.0.0", "1.0.0")}`);
+    expect((await read()).errors).toEqual([{ path: "yarn.lock", error: "yarn_lock_without_resolutions" }]);
+    await put("yarn.lock", `# yarn lockfile v1\n\n\n${entry("good@6.6.6, good@^1.0.0", "6.6.6")}`);
+    const scan = await read();
+    expect([scan.errors, scan.ids]).toEqual([[], ["npm:good@6.6.6"]]);
+  });
+
+  it("does not send packages when any registry line in a file is not public", async () => {
+    await put(".npmrc", "registry=http://npm.acme.test/\nregistry=https://registry.npmjs.org/\u2028\nregistry=https://registry.npmjs.org/\n");
+    await put("package-lock.json", JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/good": { version: "1.0.0" } } }));
+    expect((await read()).ids).toEqual([]);
   });
 
   it("follows includes the way the system does, through links", async () => {

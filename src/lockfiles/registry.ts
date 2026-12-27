@@ -14,7 +14,11 @@ import { parseYaml, YamlMap } from "./yaml.js";
 
 const MAX_BYTES = 1_000_000, MAX_TOTAL = 30_000_000;
 
-interface Registries { fallback?: string; scopes: Map<string, string>; configDependencies?: [string, unknown][] }
+interface Registries {
+  /** Yarn then installs with `--frozen-lockfile` even when yarn.lock does not match package.json. */
+  unfrozen?: boolean;
+  fallback?: string; scopes: Map<string, string>; configDependencies?: [string, unknown][];
+}
 
 /**
  * Settings that make the installer use another lockfile, folder or settings file, or rewrite package addresses.
@@ -30,8 +34,13 @@ const movesInstallError = () => new LockfileError("settings_change_what_is_insta
 
 function setRegistry(out: Registries, key: string, value: string): void {
   if (movesInstall(key, value)) throw movesInstallError();
-  if (key === "registry") out.fallback = value;
-  else if (key.startsWith("@") && key.endsWith(":registry")) out.scopes.set(key.slice(0, -9), value);
+  const scope = key.startsWith("@") && key.endsWith(":registry") ? key.slice(0, -9) : undefined;
+  // Installers disagree about which of two lines counts, so one address that is not public is enough.
+  const known = scope ? out.scopes.get(scope) : out.fallback;
+  const url = known === undefined || isPublicNpm(known) ? value : known;
+  if (key === "registry") out.fallback = url;
+  else if (scope) out.scopes.set(scope, url);
+  else if (key === "force" && value !== "false" || key === "plugnplay-override" && !["false", "0"].includes(value)) out.unfrozen = true;
 }
 
 const CREDENTIAL_KEY = /:(?:_authToken|_auth|_password|username|email|always-auth|certfile|keyfile)$/;
@@ -56,10 +65,10 @@ function parseNpmrc(content: string): Registries {
 }
 
 /** Options in the classic .yarnrc that do not change which packages `yarn install` takes. */
-const YARN_OPTIONS = new Set(["add-integrity", "audit", "cache-folder", "check-files", "disable-pnp", "emoji", "enable-pnp", "exact", "force", "frozen-lockfile", "global-folder", "ignore-engines",
+const YARN_OPTIONS = new Set(["add-integrity", "cache-folder", "check-files", "disable-pnp", "emoji", "exact", "frozen-lockfile", "global-folder", "ignore-engines",
   "ignore-optional", "ignore-platform", "ignore-scripts", "ignore-workspace-root-check", "link-duplicates", "link-folder", "mutex", "network-concurrency",
-  "network-timeout", "no-bin-links", "no-emoji", "no-progress", "non-interactive", "offline", "pnp", "prefer-offline", "prod", "production",
-  "pure-lockfile", "scripts-prepend-node-path", "silent", "skip-integrity-check", "update-checksums", "verbose"]);
+  "network-timeout", "no-bin-links", "no-emoji", "no-progress", "non-interactive", "offline", "prefer-offline", "prod", "production",
+  "pure-lockfile", "scripts-prepend-node-path", "silent", "update-checksums", "verbose"]);
 
 /** A string, number or boolean the way Yarn splits them: `1` and `true` end where the next word starts, so `true--x` is two. */
 const YARN_KEY = String.raw`"[^"\\]*"|(?!true|false)[a-zA-Z/.-][^\s:,"\\]*`;
@@ -237,6 +246,7 @@ export class Settings {
       }
     }
     if (unreadable) throw new LockfileError("registry_settings_unreadable");
+    if (posix.basename(lockfile) === "yarn.lock" && settings.some(s => s.unfrozen)) throw movesInstallError();
     return name => {
       const scope = name.startsWith("@") ? name.split("/")[0]! : "";
       const urls = settings.map(s => s.scopes.get(scope) ?? s.fallback).filter(u => u !== undefined);
@@ -244,6 +254,18 @@ export class Settings {
       if (scope === "@jsr" && urls.length === 0) return false;
       return urls.every(isPublicNpm);
     };
+  }
+
+  /**
+   * The entries that the package.json next to a classic yarn.lock needs there. With `--frozen-lockfile` Yarn does not
+   * notice when an entry for `resolutions` is missing, or, with Plug'n'Play, any entry.
+   */
+  async yarnResolutions(lockfile: string): Promise<string[]> {
+    let manifest: Json | undefined;
+    try { manifest = await this.load(join(this.root, posix.dirname(lockfile)), "package.json", parseJson); } catch { throw new LockfileError("package_json_unreadable"); }
+    if (isObject(manifest?.installConfig) && manifest.installConfig.pnp) throw movesInstallError();
+    const resolutions = isObject(manifest?.resolutions) ? manifest.resolutions : {};
+    return Object.entries(resolutions).map(([path, range]) => `${/(?:@[^/]+\/)?[^/]+$/.exec(path)?.[0] ?? path}@${String(range)}`);
   }
 
   /** Add the `configDependencies` that pnpm installs before the packages of this lockfile. */

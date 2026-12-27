@@ -44,7 +44,11 @@ function readRequirements(bytes: Buffer): Requirements {
 async function parse(settings: Settings, path: string, content: string): Promise<Collected> {
   switch (posix.basename(path)) {
     case "package-lock.json": case "npm-shrinkwrap.json": return parsePackageLock(content, await settings.npmDefault(path));
-    case "yarn.lock": return parseYarnLock(content, await settings.npmDefault(path));
+    case "yarn.lock": {
+      const out = parseYarnLock(content, await settings.npmDefault(path));
+      if (out.specs) for (const needed of await settings.yarnResolutions(path)) if (!out.specs.has(needed)) throw new LockfileError("yarn_lock_without_resolutions");
+      return out;
+    }
     case "Pipfile.lock": return parsePipfileLock(content);
     case "poetry.lock": return parsePoetryLock(content);
     case "uv.lock": return parseUvLock(content);
