@@ -109,11 +109,19 @@ function covers(range: string, version: string): boolean {
   return r[1] === "^" ? at > (first < 0 ? 2 : first) : r[1] === "~" ? at === 2 : false;
 }
 
+/** An object in package.json. Yarn also takes lists and texts, with the positions as names; those are reported. */
+function record(file: Json, field: string): Json {
+  const value = file[field];
+  if (isObject(value)) return value;
+  if (value && Object.keys(Object(value)).length) throw unsupported();
+  return {};
+}
+
 /** The entries that yarn.lock needs for these package.json files, without the ones that `resolutions` or workspaces replace. */
 export function missingEntries(manifest: Json, workspaces: Json[], specs: Set<string>, dependencies: [string, string][]): string[] {
   const missing: string[] = [], replaced = new Set<string>();
   const has = (name: string, range: string) => specs.has(`${name}@${range}`);
-  for (const [path, range] of Object.entries(isObject(manifest.resolutions) ? manifest.resolutions : {})) {
+  for (const [path, range] of Object.entries(record(manifest, "resolutions"))) {
     const name = /(?:@[^/]+\/)?[^/]+$/.exec(path)?.[0] ?? path;
     if (!has(name, String(range))) missing.push(`${name}@${String(range)}`);
     // Yarn ignores a resolution it cannot read; plain web addresses are not told apart here.
@@ -129,9 +137,9 @@ export function missingEntries(manifest: Json, workspaces: Json[], specs: Set<st
   };
   for (const file of [manifest, ...workspaces]) {
     for (const field of FIELDS) {
-      for (const [name, range] of Object.entries(isObject(file[field]) ? file[field] : {})) {
+      for (const [name, range] of Object.entries(record(file, field))) {
         // In a workspace, a range in `dependencies` wins over `devDependencies`, except `*` and empty ones.
-        const first = isObject(file.dependencies) && Object.hasOwn(file.dependencies, name) ? file.dependencies[name] : undefined;
+        const normal = record(file, "dependencies"), first = Object.hasOwn(normal, name) ? normal[name] : undefined;
         if (field === "devDependencies" && file !== manifest && typeof first === "string" && !["", "*"].includes(first.trim())) continue;
         need(name, String(range));
       }
