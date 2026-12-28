@@ -130,8 +130,9 @@ export function missingEntries(manifest: Json, workspaces: Json[], specs: Set<st
   for (const file of [manifest, ...workspaces]) {
     for (const field of FIELDS) {
       for (const [name, range] of Object.entries(isObject(file[field]) ? file[field] : {})) {
-        // In a workspace, `dependencies` win over `devDependencies`.
-        if (field === "devDependencies" && file !== manifest && isObject(file.dependencies) && Object.hasOwn(file.dependencies, name)) continue;
+        // In a workspace, a range in `dependencies` wins over `devDependencies`, except `*` and empty ones.
+        const first = isObject(file.dependencies) && Object.hasOwn(file.dependencies, name) ? file.dependencies[name] : undefined;
+        if (field === "devDependencies" && file !== manifest && typeof first === "string" && !["", "*"].includes(first.trim())) continue;
         need(name, String(range));
       }
     }
