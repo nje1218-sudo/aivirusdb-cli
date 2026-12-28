@@ -896,7 +896,7 @@ describe("ways to install something that the main file does not show", () => {
     it("reports a dependency of a workspace, and not another workspace", async () => {
       await put("yarn.lock", lock());
       await put("package.json", JSON.stringify({ workspaces: { packages: ["pkgs/*", "tools/**"] }, dependencies: { good: "^1.0.0" } }));
-      await put("pkgs/a/package.json", JSON.stringify({ name: "a", version: "1.2.3", devDependencies: { b: "^2.0.0-beta.1", l: "link:../l" } }));
+      await put("pkgs/a/package.json", JSON.stringify({ name: "a", version: "1.2.3", devDependencies: { b: "^2.0.0-beta.1", l: "link:../l", good: "7.0.0" }, dependencies: { good: "^1.0.0" } }));
       await put("tools/x/y/package.json", JSON.stringify({ name: "b", version: "2.1.0", optionalDependencies: { a: "^1.0.0" }, dependencies: { a: "1.x" }, devDependencies: { a: "1.2" } }));
       await put("elsewhere/package.json", JSON.stringify({ name: "c", version: "1.0.0", dependencies: { d: "1" } }));
       expect(await errors()).toEqual([]);
@@ -912,7 +912,7 @@ describe("ways to install something that the main file does not show", () => {
     });
 
     it.each([
-      ["1.2.x.x", "1.2.0"], ["", "9.9.9-beta"], ["01.2.0", "1.2.0"], ["latest", "1.2.0"], ["^2.0.0", "1.2.0"], ["1.2.0-beta", "1.2.0"],
+      ["1.2.x.x", "1.2.0"], ["", "9.9.9-beta"], ["01.2.0", "1.2.0"], ["latest", "1.2.0"], ["^2.0.0", "1.2.0"], ["1.2.0-beta", "1.2.0"], ["^1.0.0-a..b", "1.0.5"], ["^1.0.0-a.01", "1.0.5"],
     ])("does not take workspace version for the range %j", async (range, version) => {
       await put("yarn.lock", lock(`\na:\n  version "1.0.0"\n`));
       await put("package.json", JSON.stringify({ workspaces: ["p/*"], dependencies: { a: range } }));
@@ -924,6 +924,11 @@ describe("ways to install something that the main file does not show", () => {
       await put("yarn.lock", lock(`\na@sometag:\n  version "1.0.0"\n`));
       await put("package.json", JSON.stringify({ resolutions: { a: "sometag" }, dependencies: { a: "^6.0.0" } }));
       expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for a@^6.0.0"]);
+      for (const value of ["https:x", "1.0.0-a..b", "1.0.0-a."]) {
+        await put("yarn.lock", lock(`\n"a@${value}":\n  version "1.0.0"\n`));
+        await put("package.json", JSON.stringify({ resolutions: { a: value }, dependencies: { a: "^6.0.0" } }));
+        expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for a@^6.0.0"]);
+      }
       await put("yarn.json", "{}");
       expect(await errors()).toEqual(["yarn_workspaces_unsupported"]);
     });
@@ -935,6 +940,9 @@ describe("ways to install something that the main file does not show", () => {
       expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for evil@1.0.0"]);
       await mkdir(join(root, "p/node_modules/x"), { recursive: true });
       await symlink("..", join(root, "p/link"));
+      await put("package.json", JSON.stringify({ workspaces: ["q/**"] }));
+      await put("q/package.json", JSON.stringify({ dependencies: { evil: "1.0.0" } }));
+      expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for evil@1.0.0"]);
       for (const pattern of ["{a,b}", "../x", "/x", "!a", ".h*", ".*/*", "p/**"]) {
         await put("package.json", JSON.stringify({ workspaces: [pattern] }));
         expect(await errors()).toEqual(["yarn_workspaces_unsupported"]);
