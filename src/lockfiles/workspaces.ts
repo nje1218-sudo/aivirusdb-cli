@@ -42,7 +42,7 @@ async function expand(root: string, pattern: string, count: { folders: number; e
     for (const folder of folders) {
       if (!wild) next.add(folder ? `${folder}/${part}` : part);
       else {
-        if (deep && i < parts.length - 1) next.add(folder);
+        if (deep) next.add(folder);
         await visit(folder);
       }
     }
@@ -85,10 +85,11 @@ export async function workspaceManifests(root: string, manifest: Json): Promise<
 }
 
 const NUMBER = "(?:0|[1-9]\\d{0,9})";
-const RESOLVES = new RegExp(`^(?:[~^]|>=|=)?${NUMBER}(?:\\.${NUMBER}(?:\\.${NUMBER}(?:-[a-z][a-z0-9.-]*)?)?)?$|^(?:npm|https?|git(?:\\+[a-z]+)?|file|link):.`);
+const IDENTIFIER = `(?:${NUMBER}|\\d{0,20}[a-zA-Z-][0-9a-zA-Z-]*)`, PRERELEASE = `(?:-${IDENTIFIER}(?:\\.${IDENTIFIER})*)`;
+const RESOLVES = new RegExp(`^(?:[~^]|>=|=)?${NUMBER}(?:\\.${NUMBER}(?:\\.${NUMBER}${PRERELEASE}?)?)?$|^(?:npm|git(?:\\+[a-z]+)?):.`);
 const FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
 
-const TRIPLE = `(${NUMBER})\\.(${NUMBER})\\.(${NUMBER})(-[a-z][a-z0-9.-]*)?`;
+const TRIPLE = `(${NUMBER})\\.(${NUMBER})\\.(${NUMBER})(${PRERELEASE})?`;
 const PLAIN_RANGE = new RegExp(`^([~^]|>=|=)?${TRIPLE}$`), PLAIN_VERSION = new RegExp(`^${TRIPLE}$`);
 
 /** Whether Yarn takes a version of a workspace for this range. Only plain ranges are read. */
@@ -115,7 +116,7 @@ export function missingEntries(manifest: Json, workspaces: Json[], specs: Set<st
   for (const [path, range] of Object.entries(isObject(manifest.resolutions) ? manifest.resolutions : {})) {
     const name = /(?:@[^/]+\/)?[^/]+$/.exec(path)?.[0] ?? path;
     if (!has(name, String(range))) missing.push(`${name}@${String(range)}`);
-    // Yarn ignores a resolution that is not a version, a range or an address.
+    // Yarn ignores a resolution it cannot read; plain web addresses are not told apart here.
     if ((path === name || path === `**/${name}`) && typeof range === "string" && RESOLVES.test(range)) replaced.add(name);
   }
   const local = new Map<string, string[]>();
@@ -127,7 +128,13 @@ export function missingEntries(manifest: Json, workspaces: Json[], specs: Set<st
     missing.push(`${name}@${range}`);
   };
   for (const file of [manifest, ...workspaces]) {
-    for (const field of FIELDS) for (const [name, range] of Object.entries(isObject(file[field]) ? file[field] : {})) need(name, String(range));
+    for (const field of FIELDS) {
+      for (const [name, range] of Object.entries(isObject(file[field]) ? file[field] : {})) {
+        // In a workspace, `dependencies` win over `devDependencies`.
+        if (field === "devDependencies" && file !== manifest && isObject(file.dependencies) && Object.hasOwn(file.dependencies, name)) continue;
+        need(name, String(range));
+      }
+    }
   }
   for (const [name, range] of dependencies) need(name, range);
   return missing;
