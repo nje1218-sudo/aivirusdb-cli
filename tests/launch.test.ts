@@ -112,6 +112,19 @@ describe("packages started by an MCP server", () => {
     }
   });
 
+  it("is only sure of the common options, written in full", async () => {
+    for (const line of ["npm exec --yes true bad@1.0.0", "npx --no-fund true bad@1.0.0", "npx --color always bad@1.0.0", "npx --color bad@1.0.0", "pnpm dlx --color true bad@1.0.0", "npm exec --init.author.url --otp bad@1.0.0 good@1.0.0",
+      "npm exec --local-address --also bad good@1.0.0", "npx --cache --yes good@1.0.0", "npx --shell ./x.sh good@1.0.0", "npx --script-shell=./x.sh good@1.0.0", "npm i --otp --yes bad good@1.0.0", "uvx --no-binary bad==1.0 good==1.0",
+      "uvx -qw good==1.0 bad==1.0", "uvx -qp 3.12 bad==1.0", "uvx -wbad==1.0 good==1.0", "uv -q --no-binary x tool run good==1.0", "pip install --pyth x good==1.0", "pipx run --verb good==1.0", "bunx --smol x good@1.0.0"]) {
+      expect((await scan({ command: line })).not_compared, line).toContainEqual({ location: "mcp.json#x", reason: "PACKAGE_UNIDENTIFIED" });
+    }
+    for (const line of ["npx -y a@1.0.0 --port 3000 --color true", "npx --yes --quiet a@1.0.0", "npx --package=a@1.0.0 b -x", "npx -p a@1.0.0 -- b", "npm exec --yes --package a@1.0.0 -- b --foo", "npx --prefer-offline --registry https://registry.npmjs.org a@1.0.0",
+      "npm install -g --no-audit a@1.0.0", "pnpm dlx a@1.0.0", "pnpm --package=a@1.0.0 dlx b", "bunx --bun a@1.0.0", "bun x a@1.0.0", "yarn dlx -q a@1.0.0", "uvx --from a==1.0 b --transport stdio", "uvx --python 3.12 --with b==1.0 a==1.0", "uvx -p3.12 a==1.0", "uvx --refresh --isolated a==1.0",
+      "uv tool run a==1.0", "uv --directory /srv run --with a==1.0 s.py", "uv run --with a==1.0 python -m s --foo", "pip install -q --no-cache-dir a==1.0", "pipx run --spec a==1.0 b"]) {
+      expect(ids(await scan({ command: line })), line).toEqual([]);
+    }
+  });
+
   it("does not warn about ordinary local servers and entries without a command", async () => {
     for (const line of ["bun --inspect server.ts", "bun --port 3000 index.ts", "bun --define X:1 index.ts", "pnpm --if-present start", "yarn --prefix /app start", "yarn --non-interactive start", "yarn --mutex network start", "uv run --inexact x.py", "npm run start"]) {
       const report = await scan({ command: line });
@@ -134,6 +147,11 @@ describe("packages started by an MCP server", () => {
   it("finds credentials written in headers (MCP002)", async () => {
     for (const headers of [{ Authorization: "Bearer abc123def456xyz" }, { "X-Api-Key": "sk_live_abcdef1234567890" }, { "X-API-Key": "0f8fad5bd9cb469fa16570867728" }]) expect(ids(await scan({ url: "https://h.invalid", headers })), JSON.stringify(headers)).toEqual(["MCP002"]);
     for (const headers of [{ Authorization: "Bearer ${TOKEN}" }, { Accept: "application/json, text/event-stream" }, { "X-Tenant-Id": "0f8fad5b-d9cb-469f-a165-70867728950e" }, { Authorization: "Bearer <your-token-here-123>" }]) expect(ids(await scan({ url: "https://h.invalid", headers })), JSON.stringify(headers)).toEqual([]);
+    for (const [k, v, found] of [["PGPASSWORD", "hunter2", true], ["DB_PASSWORD", "correcthorsebattery", true], ["CLIENT_SECRET", "abcdefgh", true], ["DB_PASSWORD", "${DB_PASSWORD}", false], ["DB_PASSWORD", "<password>", false], ["DB_PASSWORD", "your-password", false], ["DB_PASSWORD", "", false], ["PWD", "/srv/app", false], ["USE_PASSWORD", "false", false]] as const) {
+      expect(ids(await scan({ command: "node", args: ["s.js"], env: { [k]: v } })), `${k}=${v}`).toEqual(found ? ["MCP002"] : []);
+    }
+    expect(hasCredentialLiteral('{"PGPASSWORD":"hunter2"}')).toBe(true);
+    expect(hasCredentialLiteral('Set PASSWORD="${PASSWORD}" or PASSWORD: "your-password"')).toBe(false);
     expect(redact("use Basic authentication for this")).toBe("use Basic authentication for this");
     expect(redact("-H 'Authorization: Bearer mysecrettokenvalue'")).not.toContain("mysecret");
     expect(ids(await scan({ command: "npm", args: ["exec", "a@1.0.0", "--port=3000"] }))).toEqual([]);

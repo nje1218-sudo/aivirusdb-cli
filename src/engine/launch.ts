@@ -71,6 +71,31 @@ const NPM_SWITCHES = words(`all allow-same-version audit bin-links browser color
   save-peer save-prod shrinkwrap sign-git-commit sign-git-tag strict-peer-deps strict-ssl timing unicode update-notifier usage version
   versions workspaces workspaces-update yes always-spawn ignore-existing shell-auto-fallback no-install quiet q help h v d dd ddd s silent
   verbose desc local n no porcelain readonly iwr a f g l S B D E O P y ws`);
+/**
+ * The options whose meaning is certain, as [without a value, with one], in the exact spelling listed. Every tool
+ * also accepts shortened names, joined letters and values where none belong, and each reads them in its own way.
+ * Any other option before a package makes the name uncertain (see `certain`): add one here only after trying it.
+ */
+const NPM_CERTAIN = [`-y --yes -q --quiet -s --silent -g --global -f --force -D --save-dev -E --save-exact --verbose --offline --prefer-offline
+  --prefer-online --ignore-scripts --legacy-peer-deps --no-audit --no-fund --no-save --no-progress --no-update-notifier --no-package-lock`,
+  "--package --registry --cache --prefix --userconfig --loglevel --fetch-timeout"];
+const UV_CERTAIN = [`-q --quiet -v --verbose --isolated --refresh --offline --no-cache -n --no-config --no-project --no-sync --no-dev --frozen --locked
+  --no-progress --no-python-downloads --native-tls --system-certs --managed-python --reinstall -U --upgrade --system --preview --inexact -m --module -s --script`,
+  `--from --with -w --with-editable --with-requirements --python -p --directory --project --index --default-index --index-url -i --extra-index-url
+  --find-links -f --index-strategy --prerelease --python-preference --env-file --extra --group --package --cache-dir --config-file --exclude-newer`];
+const CERTAIN = Object.fromEntries(Object.entries({
+  npx: [`${NPM_CERTAIN[0]} --no-install`, `${NPM_CERTAIN[1]} -p -c --call`],
+  npm: [NPM_CERTAIN[0]!, `${NPM_CERTAIN[1]} -c --call`],
+  pnpm: ["-s --silent -g --global -D --save-dev -E --save-exact -c --shell-mode --offline --prefer-offline --ignore-scripts", "--package --registry --allow-build --dir -C --prefix --reporter --loglevel"],
+  yarn: ["-q --quiet -s --silent -D --dev -E --exact --offline --ignore-scripts --non-interactive", "-p --package --cwd --registry"],
+  bun: ["--bun --silent --verbose --no-install -g --global -d --dev -E --exact --ignore-scripts", "-p --package --cwd --registry --minimum-release-age"],
+  uv: UV_CERTAIN,
+  pip: ["-q --quiet -v --verbose -U --upgrade --user --pre --no-deps --no-cache-dir --no-input --force-reinstall --break-system-packages --disable-pip-version-check",
+    "-r --requirement -c --constraint -e --editable -t --target -i --index-url --extra-index-url -f --find-links"],
+  pipx: ["-q --quiet -v --verbose -f --force --no-cache --pypackages --system-site-packages --include-deps --fetch-missing-python", "--spec --python --index-url -i --pip-args --with --suffix --preinstall"],
+}).map(([tool, [switches, values]]) => [tool, { switches: words(switches!), values: words(values!) }])) as Record<Tool, { switches: Set<string>; values: Set<string> }>;
+type Tool = "npx" | "npm" | "pnpm" | "yarn" | "bun" | "uv" | "pip" | "pipx";
+
 /** npm 10 options that take a value. npm reads an option it does not know as a switch, so the next word is the package. */
 const NPM_VALUES = words(`_auth access also audit-level auth-type before ca cache cache-max cache-min cafile call cert cidr cpu depth diff
   diff-dst-prefix diff-src-prefix diff-unified editor enjoy-by expect-result-count fetch-retries fetch-retry-factor fetch-retry-maxtimeout
@@ -351,11 +376,12 @@ function runner(ctx: Context, args: string[], from: number, takesValue: (flag: s
   const see = (flag: string, value: string | undefined) => {
     if (npm && unclear(flag, value, beforePackage)) ctx.launch.unidentified = true;
     if (npm && misplaced(flag, value, tool === "npx")) hoisted.push(value!);
-    else if (tool === "pnpm" && flag === "--shell-mode") ctx.launch.inline = true;
+    else if (tool === "pnpm" && (flag === "--shell-mode" || flag === "-c")) ctx.launch.inline = true;
     else if ((flag === "-p" && tool !== "npm") || (flag === "--p" && tool === "npx") || flag === "--package") { if (value) specs.push(value); else ctx.launch.unidentified = true; }
     else if ((flag === "-c" || flag === "--call" || (npm && flag === "--c")) && value !== undefined) script = value;
     else if (!scopedRegistry(ctx, flag, value) && NPM_REGISTRY.test(flag) && otherRegistry(flag, value)) other = true;
   };
+  certain(ctx, tool, args, from);
   const at = walk(args, from, takesValue, see), first = hoisted[0] ?? args[at];
   beforePackage = false;
   if (tool === "npm" && args[at] !== undefined && args[at - 1] !== "--") {
@@ -378,7 +404,7 @@ function runner(ctx: Context, args: string[], from: number, takesValue: (flag: s
 }
 
 /** `npm install a b`: every plain argument is a package. */
-function installs(ctx: Context, family: Family, args: string[], from: number, takesValue: (flag: string, next: string | undefined) => boolean): void {
+function installs(ctx: Context, family: Family, tool: Tool, args: string[], from: number, takesValue: (flag: string, next: string | undefined) => boolean): void {
   const specs: string[] = [];
   let other = false;
   const see = (flag: string, value: string | undefined) => {
@@ -389,11 +415,36 @@ function installs(ctx: Context, family: Family, args: string[], from: number, ta
     else if (family === "pypi" && ["-e", "--editable"].includes(flag)) { if (value) specs.push(value); }
     else if (family === "pypi" ? otherRegistry(flag, value) : flag !== "-f" && flag !== "-i" && otherRegistry(flag, value)) other = true;
   };
+  certain(ctx, tool, args, from, true);
   for (let i = from; i < args.length;) {
     i = walk(args, i, takesValue, see);
     if (i < args.length) specs.push(args[i++]!);
   }
   for (const spec of specs) addSpec(ctx, family, spec, other);
+}
+
+/**
+ * Mark the command uncertain unless every option up to the package is one of `CERTAIN`, written in full. With `all`,
+ * the options between and after the packages count too, as for an install. This only adds a notice: the package that
+ * the rest of this file reads is still reported.
+ */
+function certain(ctx: Context, tool: Tool, args: string[], from: number, all = false): void {
+  const { switches, values } = CERTAIN[tool];
+  for (let i = from; i < args.length; i++) {
+    const arg = args[i]!, next = args[i + 1];
+    if (arg === "--") return;
+    if (!arg.startsWith("-")) { if (all) continue; return; }
+    const eq = arg.indexOf("="), name = eq < 0 ? arg : arg.slice(0, eq), value = eq < 0 ? next : arg.slice(eq + 1);
+    if (switches.has(name)) {
+      // npm and pnpm take these words, and only these, as the value of a switch. Whether they do depends on the switch.
+      if (eq < 0 ? !/^(?:true|false|null|always)$/.test(next ?? "") : /^(?:true|false)$/.test(value!)) continue;
+    } else if (values.has(name) || (name.length <= 200 && eq > 0 && /^--(?:@[^:/]+:|config\.)registry$/.test(name))) {
+      if (eq > 0) continue;
+      if (next !== undefined && !next.startsWith("-")) { i++; continue; }
+    } else if (tool === "uv" && /^-p\d[\d.]{0,10}$/.test(arg)) continue; // `-p3.12`
+    ctx.launch.unidentified = true;
+    return;
+  }
 }
 
 /** `a[x,y],b` is two packages. */
@@ -410,6 +461,7 @@ function splitList(list: string): string[] {
 function uvRunner(ctx: Context, args: string[], from: number, packageFirst: boolean): number {
   const specs: string[] = [], extra: string[] = [];
   let other = false;
+  certain(ctx, "uv", args, from);
   const at = walk(args, from, inSet(UV_VALUES, ctx), (flag, value) => {
     if (flag === "--from") { if (value) specs.push(value); }
     else if (flag === "-w" || flag === "--with") for (const s of splitList(value ?? "")) extra.push(s);
@@ -428,6 +480,7 @@ function uvRunner(ctx: Context, args: string[], from: number, packageFirst: bool
 
 function uv(ctx: Context, args: string[]): number {
   let other = false;
+  certain(ctx, "uv", args, 0);
   const at = walk(args, 0, inSet(UV_VALUES, ctx), (flag, value) => { other ||= otherRegistry(flag, value); });
   const sub = args[at], next = args[at + 1];
   // Options before the subcommand count for it too.
@@ -438,8 +491,8 @@ function uv(ctx: Context, args: string[]): number {
     if (!NESTED.has(programName(args[program] ?? ""))) ctx.launch.local = true;
     return program;
   }
-  if (sub === "add") { installs(ctx, "pypi", args, at + 1, inSet(UV_VALUES, ctx)); return args.length; }
-  if (sub === "pip" && next === "install") { installs(ctx, "pypi", args, at + 2, inSet(UV_VALUES, ctx)); return args.length; }
+  if (sub === "add") { installs(ctx, "pypi", "uv", args, at + 1, inSet(UV_VALUES, ctx)); return args.length; }
+  if (sub === "pip" && next === "install") { installs(ctx, "pypi", "uv", args, at + 2, inSet(UV_VALUES, ctx)); return args.length; }
   return at + 1;
 }
 
@@ -449,6 +502,7 @@ function pipx(ctx: Context, args: string[]): number {
   if (sub !== "run" && sub !== "install" && sub !== "inject") return start + 1;
   const specs: string[] = [];
   let other = false;
+  certain(ctx, "pipx", args, start + 1, sub !== "run");
   const at = walk(args, start + 1, inSet(PIPX_VALUES, ctx), (flag, value) => {
     if (flag === "--spec" || flag === "--with" || flag === "--preinstall") { if (value) specs.push(value); }
     else if (flag === "--pip-args") other ||= /index|find-links|(?:^|\s)-[if]/.test(value ?? "");
@@ -553,7 +607,7 @@ function command(ctx: Context, tokens: string[], depth: number): void {
     const at = walk(args, 0, npmTakesValue(ctx), (flag, value) => { if (unclear(flag, value, true)) ctx.launch.unidentified = true; if (!scopedRegistry(ctx, flag, value) && NPM_REGISTRY.test(flag) && otherRegistry(flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
     const sub = args[at] ?? "";
     if (["exec", "x"].includes(sub)) rest = runner(ctx, [...args.slice(0, at), ...args.slice(at + 1)], 0, npmTakesValue(ctx), depth, "npm") + 1;
-    else if (NPM_INSTALLS.has(sub)) { installs(ctx, "npm", args, at + 1, npmTakesValue(ctx)); return; }
+    else if (NPM_INSTALLS.has(sub)) { installs(ctx, "npm", "npm", args, at + 1, npmTakesValue(ctx)); return; }
     else if (["init", "create", "innit"].includes(sub) && args[at + 1] !== undefined) ctx.launch.unidentified = true;
     else { rest = at + 1; if (NPM_OTHER.has(sub)) ctx.launch.local = true; else if (sub) ctx.launch.unidentified = true; }
   } else if (base === "pnpm" || base === "yarn" || base === "bun") {
@@ -561,8 +615,8 @@ function command(ctx: Context, tokens: string[], depth: number): void {
     const at = walk(args, 0, inSet(values, ctx), (flag, value) => { if (otherRegistry(flag, value) && flag !== "-i" && flag !== "-f" && !scopedRegistry(ctx, flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
     const sub = args[at] ?? "", without = [...args.slice(0, at), ...args.slice(at + 1)];
     if (sub === "dlx" || (sub === "x" && base === "bun")) rest = runner(ctx, without, 0, inSet(values, ctx), depth, base) + 1;
-    else if (["add", "a", "install", "i", "link", "ln", "update", "up", "upgrade"].includes(sub)) { installs(ctx, "npm", args, at + 1, inSet(values, ctx)); return; }
-    else if (sub === "global" && args[at + 1] === "add") { installs(ctx, "npm", args, at + 2, inSet(values, ctx)); return; }
+    else if (["add", "a", "install", "i", "link", "ln", "update", "up", "upgrade"].includes(sub)) { installs(ctx, "npm", base, args, at + 1, inSet(values, ctx)); return; }
+    else if (sub === "global" && args[at + 1] === "add") { installs(ctx, "npm", base, args, at + 2, inSet(values, ctx)); return; }
     else if (["create", "init", "c"].includes(sub) && args[at + 1] !== undefined) ctx.launch.unidentified = true;
     else { rest = at + 1; if (sub) ctx.launch.local = true; } // a script of the project, or a file
   } else if (base === "uvx") rest = uvRunner(ctx, args, 0, true);
@@ -570,7 +624,7 @@ function command(ctx: Context, tokens: string[], depth: number): void {
   else if (base === "pipx") rest = pipx(ctx, args);
   else if (/^pip[\d.]*$/.test(base)) {
     const at = walk(args, 0, inSet(PIP_VALUES, ctx), (flag, value) => { if (otherRegistry(flag, value)) setEnv(ctx, "PIP_INDEX_URL", "option"); });
-    if (args[at] === "install") { installs(ctx, "pypi", args, at + 1, inSet(PIP_VALUES, ctx)); return; }
+    if (args[at] === "install") { installs(ctx, "pypi", "pip", args, at + 1, inSet(PIP_VALUES, ctx)); return; }
   } else if (["docker", "podman", "nerdctl"].includes(base)) rest = docker(ctx, args);
   else if (base === "deno") {
     const spec = args.find((a) => /^(?:npm:|jsr:|https?:)/i.test(a));

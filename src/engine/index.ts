@@ -7,7 +7,7 @@
  * against the advisory database.
  */
 import { readLaunch } from "./launch.js";
-import { excerpt, hasCredentialLiteral, looksLikeSecretLiteral, redact } from "./redact.js";
+import { excerpt, hasCredentialLiteral, looksLikeSecretLiteral, namedSecret, redact } from "./redact.js";
 import { PERMISSION_RULES } from "./rules/permissions.js";
 import { TEXT_RULES } from "./rules/text.js";
 import type { Finding, NotCompared, PackageRef, ScanReport, Severity, TargetKind, Verdict } from "./types.js";
@@ -17,7 +17,7 @@ export { hasCredentialLiteral, redact } from "./redact.js";
 export { PERMISSION_RULES, GITHUB_SCOPES_DOC } from "./rules/permissions.js";
 export { TEXT_RULES } from "./rules/text.js";
 
-export const RULES_VERSION = "2026-12-27.1";
+export const RULES_VERSION = "2026-12-28.1";
 const MAX_INPUT_BYTES = 1_000_000;
 /** More servers than any real config has. A file over the limit is refused, not cut. */
 export const MAX_MCP_SERVERS = 200;
@@ -258,7 +258,7 @@ export async function scanMcpConfig(path: string, content: string): Promise<Scan
 
     {
       const literal = Object.entries(env)
-        .filter(([, v]) => typeof v === "string" && looksLikeSecretLiteral(v))
+        .filter(([k, v]) => typeof v === "string" && (looksLikeSecretLiteral(v) || namedSecret(k, v)))
         .map(([k]) => k);
       for (const headers of [server.headers, server.http_headers, isObject(server.requestInit) ? server.requestInit.headers : undefined]) {
         if (isObject(headers)) for (const [k, v] of Object.entries(headers)) if (typeof v === "string" && secretHeader(k, v)) literal.push(k);

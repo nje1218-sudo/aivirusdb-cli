@@ -41,6 +41,13 @@ export function redact(text: string): string {
   return out;
 }
 
+/** `PGPASSWORD`, `DB_PASSWORD`, `client_secret`: the value is a secret whatever it looks like. */
+const SECRET_NAME = /(?:password|passwd|passphrase|_pwd|secret)$/i;
+/** `$VAR`, `<your-password>`, `{env:X}`, `changeme`, `true`: something that stands for a value. */
+const PLACEHOLDER = /^(?:[$<{%*]|your|change|replace|example|placeholder|insert|enter|todo|x{3}|(?:true|false|null|none|required|optional)$)/i;
+/** True when a setting with this name holds a password written out. */
+export const namedSecret = (name: string, value: string): boolean => SECRET_NAME.test(name.slice(-100)) && value.trim().length >= 6 && !/\s/.test(value.trim()) && !PLACEHOLDER.test(value.trim());
+
 /** True when text holds a known token format. */
 export const hasToken = (text: string): boolean => SECRET_PATTERNS.some((p) => new RegExp(p.source, p.flags.replace("g", "")).test(text));
 
@@ -53,6 +60,8 @@ export const hasToken = (text: string): boolean => SECRET_PATTERNS.some((p) => n
  */
 export function hasCredentialLiteral(text: string): boolean {
   if (hasToken(text)) return true;
+  // `"PGPASSWORD": "hunter2"`: an upper-case name with a quoted value is a setting, not a sentence.
+  for (const m of text.matchAll(/(PASSWORD|PASSWD|PASSPHRASE)["']?\s{0,16}[:=]\s{0,16}["']([^"'\s]{6,512})["']/g)) if (namedSecret(m[1]!, m[2]!)) return true;
   for (const pattern of [ASSIGNMENT, AUTHORIZATION]) for (const m of text.matchAll(pattern)) {
     let value = m[2] ?? "", end = value.length;
     while (end > 0 && "),;.".includes(value[end - 1]!)) end--;
