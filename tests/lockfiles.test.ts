@@ -911,12 +911,31 @@ describe("ways to install something that the main file does not show", () => {
       expect(scan.ids).toEqual(["npm:good@1.0.0"]);
     });
 
+    it.each([
+      ["1.2.x.x", "1.2.0"], ["", "9.9.9-beta"], ["01.2.0", "1.2.0"], ["latest", "1.2.0"], ["^2.0.0", "1.2.0"], ["1.2.0-beta", "1.2.0"],
+    ])("does not take workspace version for the range %j", async (range, version) => {
+      await put("yarn.lock", lock(`\na:\n  version "1.0.0"\n`));
+      await put("package.json", JSON.stringify({ workspaces: ["p/*"], dependencies: { a: range } }));
+      await put("p/a/package.json", JSON.stringify({ name: "a", version }));
+      expect(await errors()).toEqual([`yarn_lock_incomplete: no entry for a@${range}`]);
+    });
+
+    it("does not rely on resolutions that Yarn ignores, or on projects with a yarn.json", async () => {
+      await put("yarn.lock", lock(`\na@sometag:\n  version "1.0.0"\n`));
+      await put("package.json", JSON.stringify({ resolutions: { a: "sometag" }, dependencies: { a: "^6.0.0" } }));
+      expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for a@^6.0.0"]);
+      await put("yarn.json", "{}");
+      expect(await errors()).toEqual(["yarn_workspaces_unsupported"]);
+    });
+
     it("finds workspaces in node_modules, and reports patterns it cannot follow", async () => {
       await put("yarn.lock", lock());
       await put("package.json", JSON.stringify({ workspaces: ["node_modules/a"] }));
       await put("node_modules/a/package.json", JSON.stringify({ name: "a", version: "1.0.0", dependencies: { evil: "1.0.0" } }));
       expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for evil@1.0.0"]);
-      for (const pattern of ["{a,b}", "../x", "/x", "!a"]) {
+      await mkdir(join(root, "p/node_modules/x"), { recursive: true });
+      await symlink("..", join(root, "p/link"));
+      for (const pattern of ["{a,b}", "../x", "/x", "!a", ".h*", ".*/*", "p/**"]) {
         await put("package.json", JSON.stringify({ workspaces: [pattern] }));
         expect(await errors()).toEqual(["yarn_workspaces_unsupported"]);
       }

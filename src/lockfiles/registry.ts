@@ -10,7 +10,7 @@ import { Collected, isObject, isPublicNpm, isPublicPypi, LockfileError, parseJso
 import { configDependencies } from "./pnpm.js";
 import { parseRequirements } from "./python.js";
 import { parseToml, TomlTable } from "./toml.js";
-import { missingEntries, workspaceManifests } from "./workspaces.js";
+import { missingEntries, readManifest, workspaceManifests } from "./workspaces.js";
 import { parseYaml, YamlMap } from "./yaml.js";
 
 const MAX_BYTES = 1_000_000, MAX_TOTAL = 30_000_000;
@@ -266,8 +266,7 @@ export class Settings {
   /** The entries that the project needs and a classic yarn.lock lacks: Yarn would install those packages without a word. */
   async yarnComplete(lockfile: string, specs: Set<string>, dependencies: [string, string][]): Promise<string[]> {
     const folder = join(this.root, posix.dirname(lockfile));
-    let manifest: Json | undefined;
-    try { manifest = await this.load(folder, "package.json", parseJson); } catch { throw new LockfileError("package_json_unreadable"); }
+    const manifest = await readManifest(folder, "");
     if (isObject(manifest?.installConfig) && manifest.installConfig.pnp) throw movesInstallError();
     return missingEntries(manifest ?? {}, await workspaceManifests(folder, manifest ?? {}), specs, dependencies);
   }
