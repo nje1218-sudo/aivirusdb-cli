@@ -920,6 +920,13 @@ describe("ways to install something that the main file does not show", () => {
       expect(await errors()).toEqual([`yarn_lock_incomplete: no entry for a@${range}`]);
     });
 
+    it.each(["*", "", null])("needs the range in devDependencies when dependencies has %j", async range => {
+      await put("yarn.lock", lock(`\n"a@*", a@, a@null:\n  version "1.0.0"\n`).replace("a@,", `"a@",`));
+      await put("package.json", JSON.stringify({ workspaces: ["p/*"] }));
+      await put("p/x/package.json", JSON.stringify({ dependencies: { a: range }, devDependencies: { a: "^6.0.0" } }));
+      expect(await errors()).toEqual(["yarn_lock_incomplete: no entry for a@^6.0.0"]);
+    });
+
     it("does not rely on resolutions that Yarn ignores, or on projects with a yarn.json", async () => {
       await put("yarn.lock", lock(`\na@sometag:\n  version "1.0.0"\n`));
       await put("package.json", JSON.stringify({ resolutions: { a: "sometag" }, dependencies: { a: "^6.0.0" } }));
