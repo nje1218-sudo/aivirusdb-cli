@@ -1,5 +1,6 @@
 /** Run every local check for a project and combine the results. */
 import { BATCH_SIZE, lookupPackages, MAX_REQUESTS, packageKey, type Fetch, type LookupResult } from "./api.js";
+import type { Match } from "./api.js";
 import type { ShareResult } from "./share.js";
 import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type PackageRef, type ScanReport, type Severity } from "./engine/index.js";
@@ -41,7 +42,7 @@ export interface ProjectScan {
   /** Present only with --lockfiles. */
   lockfiles?: LockfileSummary;
   /** Why the check is incomplete; empty when it is complete. --strict fails on any entry. */
-  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed" | "mcp_not_identified" | "no_lockfile"; detail: string }[];
+  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "malicious_check" | "not_read" | "not_parsed" | "mcp_not_identified" | "no_lockfile"; detail: string }[];
   /** Present only when files were offered for sharing (--share). */
   samples?: ShareResult[];
 }
@@ -195,6 +196,10 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
     out.push({ reason: "unknown_verdict", detail: `${unknown.length} package(s) with an unknown result: `
       + examples(unknown.map(p => `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`)) });
   }
+  const undecided = undecidedPackages(scan);
+  if (undecided.length) {
+    out.push({ reason: "malicious_check", detail: `${undecided.length} affected package(s) not fully compared with malicious-package reports: ${examples(undecided)}` });
+  }
   if (scan.skipped.length) {
     out.push({ reason: "not_read", detail: `${scan.skipped.length} file(s) or folder(s) not read: ${examples(scan.skipped.map(s => `${s.path} (${s.reason})`))}` });
   }
@@ -215,12 +220,57 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
 
 const RANK: Record<Severity, number> = { low: 1, medium: 2, high: 3, critical: 4 };
 
-/** True when any finding (or affected package) is at or above the threshold. */
-export function exceedsThreshold(scan: ProjectScan, failOn: Severity | "none"): boolean {
-  if (failOn === "none") return false;
-  const limit = RANK[failOn];
-  const findings = scan.reports.some(r => r.findings.some(f => RANK[f.severity] >= limit));
-  const affected = scan.advisories.status === "checked" && scan.advisories.result.packages.some(p => p.verdict === "affected"
-    && p.matches.some(m => (m.severity && Object.hasOwn(RANK, m.severity) ? RANK[m.severity as Severity] : RANK.high) >= limit));
-  return findings || affected;
+export type Level = Severity | "none";
+/**
+ * `failOn` is for the scan's own findings, AIVirusDB records and malicious-package reports. `external` is for public
+ * advisories that AIVirusDB passes on without having reviewed them; they only count when the user asks for it.
+ */
+export interface Thresholds { failOn: Level; external: Level }
+
+/** A public vulnerability advisory that AIVirusDB has not reviewed. The API marks these; a malicious-package report never is one. */
+export const isExternal = (m: Match): boolean =>
+  m.reviewed === false && m.source === "osv.dev" && ![m.id, ...m.advisory_ids].some(id => /\bMAL-/i.test(id));
+
+/** True when this match alone fails the run. Without a known severity it counts as high. */
+export function matchFails(m: Match, { failOn, external }: Thresholds): boolean {
+  const level = isExternal(m) ? external : failOn;
+  return level !== "none" && (m.severity && Object.hasOwn(RANK, m.severity) ? RANK[m.severity as Severity] : RANK.high) >= RANK[level];
 }
+
+/** True when any finding (or affected package) is at or above its threshold. */
+export function exceedsThreshold(scan: ProjectScan, thresholds: Thresholds): boolean {
+  const { failOn } = thresholds;
+  return (failOn !== "none" && scan.reports.some(r => r.findings.some(f => RANK[f.severity] >= RANK[failOn])))
+    || affectedPackages(scan).some(p => p.matches.some(m => matchFails(m, thresholds)));
+}
+
+const affectedPackages = (scan: ProjectScan) =>
+  scan.advisories.status === "checked" ? scan.advisories.result.packages.filter(p => p.verdict === "affected") : [];
+
+/** Affected packages of which the API could not say whether they are reported as malicious. Without another match these would be `unknown`. */
+function undecidedPackages(scan: ProjectScan): string[] {
+  return affectedPackages(scan).filter(p => p.malicious_list_not_compared || p.unconfirmed_reports?.length)
+    .map(p => `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}${p.unconfirmed_reports ? ` (${p.unconfirmed_reports.map(r => r.id).join(" ")})` : ""}`);
+}
+
+/** Shown whenever a malicious-package check of an affected package was left open; null otherwise. */
+export function undecidedNote(scan: ProjectScan): string | null {
+  const names = undecidedPackages(scan);
+  return names.length ? `could not decide whether these affected package(s) are reported as malicious: ${examples(names)}` : null;
+}
+
+/** Says that some external advisories did not count; null when there are none. */
+export function externalNote(scan: ProjectScan, thresholds: Thresholds): string | null {
+  const n = affectedPackages(scan).filter(p => p.matches.some(m => isExternal(m) && !matchFails(m, thresholds))).length;
+  if (!n) return null;
+  return `${n} package(s) have public advisories that AIVirusDB has not reviewed and that do not fail the run. `
+    + (thresholds.external === "none" ? "Use --fail-on-external <level> to make them count" : `The level for them is ${thresholds.external}`);
+}
+
+/** What to add below a match: who stands behind it, and the versions its source names as fixed. */
+export const matchNotes = (m: Match): string[] => [
+  ...(isExternal(m) ? [`External advisory${m.source ? ` from ${m.source}` : ""}, ${m.severity ?? "unknown"} severity, not reviewed by AIVirusDB`] : []),
+  ...(m.fixed_versions?.length ? [`Named as fixed: ${m.fixed_versions.join("; ")}`] : []),
+];
+export const omittedMatches = (p: { omitted_matches?: number }): string | null =>
+  (p.omitted_matches ? `${p.omitted_matches} more advisories for this version are not listed.` : null);

@@ -6,7 +6,7 @@ import { actionLines, actionsHeading, omittedNote, orderedActions, sources, vers
 import { isLockfile } from "./discover.js";
 import { isSettingsFile } from "./lockfiles/registry.js";
 import { lockfileLine, lookupWarning } from "./format.js";
-import { elsewhereNote, nothingChecked, serversNote, type ProjectScan } from "./scan.js";
+import { elsewhereNote, externalNote, isExternal, matchFails, matchNotes, nothingChecked, omittedMatches, serversNote, undecidedNote, type ProjectScan, type Thresholds } from "./scan.js";
 import { oneLine, visible } from "./text.js";
 import type { Severity } from "./engine/index.js";
 
@@ -23,7 +23,7 @@ const LEVEL: Record<Severity, "error" | "warning" | "notice"> = {
 };
 
 /** One workflow command per finding. File paths are relative to the scanned root. */
-export function annotations(scan: ProjectScan, pathPrefix = ""): string[] {
+export function annotations(scan: ProjectScan, thresholds: Thresholds, pathPrefix = ""): string[] {
   const out: string[] = [];
   for (const report of scan.reports) {
     for (const f of report.findings) {
@@ -44,10 +44,11 @@ export function annotations(scan: ProjectScan, pathPrefix = ""): string[] {
       for (const [i, m] of p.matches.entries()) {
         const title = `title=${escapeProperty(`${m.advisory_ids[0] ?? m.id} ${p.package.name}@${p.package.version ?? "?"}`)}`;
         // The steps are about the package, so they go with its first advisory only.
-        const message = escapeData([m.title ?? "Known advisory", ...(m.evidence_url ? [m.evidence_url] : []), ...(i === 0 ? actionLines(p) : [])].join("\n"));
+        const message = escapeData([m.title ?? "Known advisory", ...(m.evidence_url ? [m.evidence_url] : []), ...matchNotes(m),
+          ...(i === 0 ? [omittedMatches(p) ?? [], actionLines(p)].flat() : [])].join("\n"));
         for (const place of places.length ? places : [undefined]) {
           const props = place ? [`file=${escapeProperty(pathPrefix + place.path)}`, ...(place.line ? [`line=${place.line}`] : []), title] : [title];
-          out.push(`::error ${props.join(",")}::${message}`);
+          out.push(`::${isExternal(m) && !matchFails(m, thresholds) ? "warning" : "error"} ${props.join(",")}::${message}`);
         }
       }
     }
@@ -56,6 +57,8 @@ export function annotations(scan: ProjectScan, pathPrefix = ""): string[] {
   if (warning) out.push(`::warning title=AIVirusDB advisory lookup incomplete::${escapeData(warning)}`);
   const nothing = nothingChecked(scan);
   if (nothing) out.push(`::warning title=AIVirusDB dependencies not checked::${escapeData(nothing)}`);
+  const undecided = undecidedNote(scan);
+  if (undecided) out.push(`::warning title=AIVirusDB malicious-package check incomplete::${escapeData(undecided)}`);
   for (const { path, why } of unreadLockfiles(scan)) {
     out.push(`::warning file=${escapeProperty(pathPrefix + path)},title=AIVirusDB lockfile not fully checked::${escapeData(`${why}. Packages that could not be read were not checked.`)}`);
   }
@@ -112,7 +115,7 @@ function stepsMarkdown(scan: ProjectScan): string[] {
   return lines;
 }
 
-export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: string, strict = false): string {
+export function summaryMarkdown(scan: ProjectScan, failed: boolean, thresholds: Thresholds, strict = false): string {
   const rows: string[] = [];
   for (const report of scan.reports) {
     for (const f of report.findings) {
@@ -126,18 +129,20 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
       const where = `${code(`${p.package.name}@${p.package.version ?? "?"}`)}${places ? ` in ${places}` : ""}`;
       for (const m of p.matches) {
         const id = plain(m.advisory_ids[0] ?? m.id), link = m.evidence_url ? `[${id}](${m.evidence_url})` : id;
-        rows.push(`| ${m.severity ?? "high"} | ${link} | ${plain(m.title ?? "Known advisory")} | ${cell(where)} |`);
+        rows.push(`| ${m.severity ?? (isExternal(m) ? "unknown" : "high")} | ${link} | ${[m.title ?? "Known advisory", ...matchNotes(m)].map(plain).join("<br>")} | ${cell(where)} |`);
       }
+      const more = omittedMatches(p);
+      if (more) rows.push(`| | | ${plain(more)} | ${cell(where)} |`);
     }
   }
   const files = scan.reports.filter(r => r.target_kind !== "permission_set").length;
-  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), unread = unreadLockfiles(scan);
+  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), external = externalNote(scan, thresholds), undecided = undecidedNote(scan), unread = unreadLockfiles(scan);
   // With --lockfiles, a check mark means that the dependencies were looked up.
   const partial = scan.mcp_elsewhere.length > 0 || !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
   const lines = [
-    `## AIVirusDB scan ${failed ? "❌" : warning || partial ? "⚠️" : "✅"}`,
+    `## AIVirusDB scan ${failed ? "❌" : warning || partial || external || undecided ? "⚠️" : "✅"}`,
     "",
-    `Rules \`${scan.rules_version}\` · ${files} file(s) checked · fail on \`${failOn}\``,
+    `Rules \`${scan.rules_version}\` · ${files} file(s) checked · fail on \`${thresholds.failOn}\` · external advisories \`${thresholds.external}\``,
     "",
   ];
   const locks = lockfileLine(scan);
@@ -148,6 +153,8 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
   if (warning) lines.push(`> **Warning:** ${code(warning)}`, "");
   if (nothing) lines.push(`> **Warning:** ${code(nothing)}`, "");
   if (elsewhere) lines.push(`> **Note:** ${code(elsewhere)}`, "");
+  if (undecided) lines.push(`> **Warning:** ${code(undecided)}`, "");
+  if (external) lines.push(`> **Note:** ${code(external)}`, "");
   const servers = serversNote(scan);
   if (servers) lines.push(`${servers}.`, "");
   for (const { path, why } of unread) lines.push(`> **Warning:** ${code(path)} was not fully checked: ${code(why)}`, "");

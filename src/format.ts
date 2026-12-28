@@ -1,6 +1,6 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
-import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, serversNote, type ProjectScan } from "./scan.js";
+import { elsewhereNote, externalNote, includesNotRead, isExternal, lookupProblem, matchNotes, nothingChecked, omittedMatches, serversNote, undecidedNote, type ProjectScan, type Thresholds } from "./scan.js";
 import { oneLine } from "./text.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
@@ -27,7 +27,7 @@ export function lockfileLine(scan: ProjectScan): string | null {
     + (l.includes_not_read ? ` · ${includesNotRead(l.includes_not_read)}` : "");
 }
 
-export function formatText(scan: ProjectScan): string {
+export function formatText(scan: ProjectScan, thresholds: Thresholds): string {
   const lines: string[] = [];
   const files = scan.reports.filter(r => r.target_kind !== "permission_set");
   lines.push(`AIVirusDB scan · rules ${scan.rules_version} · ${files.length} file(s) checked`);
@@ -52,11 +52,14 @@ export function formatText(scan: ProjectScan): string {
       if (p.verdict === "affected") {
         total++;
         for (const m of p.matches) {
-          lines.push(`✖ ADVISORY ${(m.advisory_ids[0] ?? m.id).padEnd(20)} ${name}`);
+          lines.push(`${isExternal(m) ? "! EXTERNAL" : "✖ ADVISORY"} ${(m.advisory_ids[0] ?? m.id).padEnd(20)} ${name}`);
           for (const l of p.locations ?? []) lines.push(`    in ${l.path}${l.line ? `:${l.line}` : ""}`);
           if (m.title) lines.push(`    ${m.title}`);
           if (m.evidence_url) lines.push(`    ${m.evidence_url}`);
+          for (const note of matchNotes(m)) lines.push(`    ${note}`);
         }
+        const more = omittedMatches(p);
+        if (more) lines.push(`    ${more}`);
         lines.push(...steps);
       } else if (p.verdict === "unknown") {
         lines.push(`? UNKNOWN  ${name} (${p.reason ?? "cannot_evaluate"})`, ...steps);
@@ -76,10 +79,14 @@ export function formatText(scan: ProjectScan): string {
   if (warning) lines.push(`! WARNING: ${warning}`);
   const nothing = nothingChecked(scan);
   if (nothing) lines.push(`! WARNING: ${nothing}`);
+  const undecided = undecidedNote(scan);
+  if (undecided) lines.push(`! WARNING: ${undecided}`);
   const elsewhere = elsewhereNote(scan);
   if (elsewhere) lines.push(`! ${elsewhere}`);
   const servers = serversNote(scan);
   if (servers) lines.push(`· ${servers}`);
+  const external = externalNote(scan, thresholds);
+  if (external) lines.push(`· ${external}`);
   lines.push(total === 0
     ? "No known issues found. This means no rule or advisory matched; it is not a guarantee of safety."
     : `${total} issue(s) found.`);

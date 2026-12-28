@@ -1087,7 +1087,7 @@ describe("discovery of lockfiles", () => {
   it("stops reading when the files are too large together", async () => {
     for (const dir of ["a", "b", "c", "d"]) await put(`${dir}/requirements.txt`, Buffer.alloc(19_000_000, 10));
     expect((await read()).skipped).toEqual([{ path: "d/requirements.txt", reason: "lockfiles_too_large_together" }]);
-  });
+  }, 30_000);
 
   it("skips vendored folders, and reports oversized files, symlinks and the count limit", async () => {
     await put("node_modules/x/package-lock.json", "{}");

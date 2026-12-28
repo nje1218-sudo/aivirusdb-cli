@@ -47,6 +47,7 @@ aivirusdb scan [dir] [options]
   --json                 Machine-readable JSON output (same as --format json)
   --format <format>      text | json | github (annotations + job summary)
   --fail-on <level>      critical | high | medium | low | none (default: high)
+  --fail-on-external <level>  The same for public advisories AIVirusDB has not reviewed (default: none)
   --lockfiles            Also look up the packages in lockfiles and requirements*.txt (needs an API key)
   --strict               Exit 1 when the check is incomplete
   --github-scopes <list> Comma-separated GitHub OAuth scopes the agent holds
@@ -55,7 +56,7 @@ aivirusdb scan [dir] [options]
   --no-share             Never ask to share flagged files
 ```
 
-Exit codes: `0` nothing at or above `--fail-on`, `1` issues at or above it (or, with `--strict`, an
+Exit codes: `0` nothing at or above `--fail-on` or `--fail-on-external`, `1` issues at or above one of them (or, with `--strict`, an
 incomplete check), `2` usage or runtime error.
 
 ### Strict mode
@@ -67,6 +68,7 @@ exits `1`, and prints the reason, when any of these is true:
 - there were packages to look up and the lookup was skipped (including no API key), failed (including
   a used-up monthly quota) or answered only some of them;
 - a package result is `unknown`, for example because the version is not pinned;
+- an affected package could not be fully compared with malicious-package reports;
 - a file or folder was not read: too large, unreadable, nested too deep, a lockfile that is a symlink,
   a folder linked from outside the scanned folder, or over the file count or total size limit;
 - a lockfile has a format the scanner does not support: `bun.lock`, `bun.lockb`, `pdm.lock` or `pylock.toml`;
@@ -104,13 +106,14 @@ jobs:
       - uses: nje1218-sudo/aivirusdb-cli@main   # pin to a release tag or commit SHA
         with:
           fail-on: high                          # critical | high | medium | low | none
+          # fail-on-external: critical           # also fail on public advisories we have not reviewed
           # lockfiles: true                      # also look up lockfile packages (needs api-key)
           # strict: true                         # fail when the check is incomplete
           # github-scopes: repo,workflow         # scopes your agent's token holds
           # api-key: ${{ secrets.AIVIRUSDB_API_KEY }}  # optional advisory lookup
 ```
 
-Inputs: `path` (default `.`), `fail-on` (default `high`), `lockfiles` (default `false`),
+Inputs: `path` (default `.`), `fail-on` (default `high`), `fail-on-external` (default `none`), `lockfiles` (default `false`),
 `strict` (default `false`), `github-scopes`, `api-key`. GitHub does not pass secrets to workflows
 triggered by pull requests from forks, so there `strict` fails when there are packages to look up.
 Output: `exit-code`. The action builds the scanner from its own source, so it installs the
@@ -126,6 +129,17 @@ against known vulnerabilities and malicious-package reports, set an AIVirusDB AP
 export AIVIRUSDB_API_KEY=aivdb_...
 npx aivirusdb scan .
 ```
+
+### External advisories
+
+For npm and PyPI packages the API can also pass on known vulnerabilities published through [OSV.dev](https://osv.dev/).
+AIVirusDB has not reviewed those. The output marks them `EXTERNAL`, links the original advisory and lists the
+versions it names as fixed.
+
+They are shown but do not change the exit code. To make them count, set a level of their own, for example
+`--fail-on-external critical`; an advisory without a known severity counts as high. `--fail-on` covers everything
+else: findings in your files, published AIVirusDB records and reports of malicious packages. Version 0.2.1 and
+older do not tell the two apart, so there external advisories count towards `--fail-on`.
 
 ### Lockfiles
 
