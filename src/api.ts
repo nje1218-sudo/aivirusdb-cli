@@ -5,6 +5,7 @@
  * findings never leave the machine here; sharing a whole file is a separate,
  * explicit step (see share.ts).
  */
+import { readHandling, type Handling } from "./actions.js";
 import type { PackageRef } from "./engine/index.js";
 
 export const DEFAULT_API_URL = "https://www.aivirusdb.com/v1/check";
@@ -14,7 +15,7 @@ export const KEY_PATTERN = /^aivdb_[A-Za-z0-9_-]{43}$/;
 export const BATCH_SIZE = 100;
 export const MAX_REQUESTS = 10;
 
-export interface PackageResult {
+export interface PackageResult extends Handling {
   package: { ecosystem: string; name: string; version?: string; source?: string };
   verdict: "affected" | "not_known_affected" | "unknown";
   reason?: string;
@@ -116,7 +117,8 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   if (!data || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
   // An answer that cannot be read counts as no answer, so its package is reported as not checked.
   data.packages = data.packages.filter(p => typeof p?.package?.name === "string" && VERDICTS.has(p.verdict) && (Array.isArray(p.matches) || p.verdict === "affected"))
-    .slice(0, packages.length);
+    .slice(0, packages.length)
+    .map(({ recommended_action, actions, ...p }) => ({ ...p, ...readHandling({ recommended_action, actions }) }));
   for (const p of data.packages) {
     p.matches = (Array.isArray(p.matches) ? p.matches : []).filter(m => Array.isArray(m?.advisory_ids));
     // Still a finding, so it must show up and count.

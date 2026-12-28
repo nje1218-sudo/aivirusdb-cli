@@ -2,6 +2,7 @@
  * GitHub Actions output: workflow-command annotations (shown inline on the PR
  * diff) and a Markdown job summary.
  */
+import { actionLines, actionsHeading, omittedNote, orderedActions, sources, versionList } from "./actions.js";
 import { isLockfile } from "./discover.js";
 import { isSettingsFile } from "./lockfiles/registry.js";
 import { lockfileLine, lookupWarning } from "./format.js";
@@ -40,9 +41,10 @@ export function annotations(scan: ProjectScan, pathPrefix = ""): string[] {
     for (const p of scan.advisories.result.packages) {
       if (p.verdict !== "affected") continue;
       const places = p.locations ?? [];
-      for (const m of p.matches) {
+      for (const [i, m] of p.matches.entries()) {
         const title = `title=${escapeProperty(`${m.advisory_ids[0] ?? m.id} ${p.package.name}@${p.package.version ?? "?"}`)}`;
-        const message = escapeData(`${m.title ?? "Known advisory"}${m.evidence_url ? `\n${m.evidence_url}` : ""}`);
+        // The steps are about the package, so they go with its first advisory only.
+        const message = escapeData([m.title ?? "Known advisory", ...(m.evidence_url ? [m.evidence_url] : []), ...(i === 0 ? actionLines(p) : [])].join("\n"));
         for (const place of places.length ? places : [undefined]) {
           const props = place ? [`file=${escapeProperty(pathPrefix + place.path)}`, ...(place.line ? [`line=${place.line}`] : []), title] : [title];
           out.push(`::error ${props.join(",")}::${message}`);
@@ -80,6 +82,31 @@ function cell(value: string): string {
 /** Untrusted text as inline code: a backtick would end the code span. */
 function code(value: string): string {
   return `\`${oneLine(value).replace(/`/g, "'")}\``;
+}
+
+const MAX_STEP_PACKAGES = 50;
+const VERDICT_ORDER = { affected: 0, unknown: 1, not_known_affected: 2 };
+
+/** The API's suggested steps per package, affected packages first. */
+function stepsMarkdown(scan: ProjectScan): string[] {
+  if (scan.advisories.status !== "checked") return [];
+  const packages = scan.advisories.result.packages.filter(p => p.actions?.length || p.actions_omitted)
+    .sort((a, b) => VERDICT_ORDER[a.verdict] - VERDICT_ORDER[b.verdict]);
+  if (!packages.length) return [];
+  const lines = ["### What to do", ""];
+  for (const p of packages.slice(0, MAX_STEP_PACKAGES)) {
+    const name = `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`;
+    lines.push(`**${code(name)}** · ${p.verdict.replace(/_/g, " ")} · ${actionsHeading(p) ?? omittedNote(p)}`, "");
+    orderedActions(p).forEach((a, i) => {
+      const versions = versionList(a), { shown, more } = sources(a);
+      const links = shown.map(b => `[${b.id.replace(/_/g, "\\_")}](${b.url})`).join(", ");
+      lines.push(`${i + 1}. ${code(a.text)}${versions ? `<br>${code(versions)}` : ""}${links ? `<br>Source: ${links}${more ? ` and ${more} more` : ""}` : ""}`);
+    });
+    lines.push("");
+    if (p.actions?.length && p.actions_omitted) lines.push(`${omittedNote(p)}`, "");
+  }
+  if (packages.length > MAX_STEP_PACKAGES) lines.push(`Steps for ${packages.length - MAX_STEP_PACKAGES} more package(s) are not shown here.`, "");
+  return lines;
 }
 
 export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: string, strict = false): string {
@@ -121,6 +148,7 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
   for (const { path, why } of unread) lines.push(`> **Warning:** ${code(path)} was not fully checked: ${code(why)}`, "");
   if (rows.length) lines.push("| Severity | Rule | Finding | Where |", "|---|---|---|---|", ...rows, "");
   else lines.push("No known issues found. This means no rule or advisory matched; it is not a guarantee of safety.", "");
+  lines.push(...stepsMarkdown(scan));
   if (scan.advisories.status === "skipped" && scan.advisories.reason === "no_api_key") {
     lines.push("Known-advisory lookup was skipped. Set an `api-key` to check packages against known advisories.", "");
   }

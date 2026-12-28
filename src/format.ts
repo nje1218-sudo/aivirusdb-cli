@@ -1,4 +1,5 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
+import { actionLines } from "./actions.js";
 import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
 import { oneLine } from "./text.js";
 
@@ -45,6 +46,7 @@ export function formatText(scan: ProjectScan): string {
   if (scan.advisories.status === "checked") {
     for (const p of scan.advisories.result.packages) {
       const name = `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`;
+      const steps = actionLines(p).map(l => `    ${l}`);
       if (p.verdict === "affected") {
         total++;
         for (const m of p.matches) {
@@ -53,8 +55,12 @@ export function formatText(scan: ProjectScan): string {
           if (m.title) lines.push(`    ${m.title}`);
           if (m.evidence_url) lines.push(`    ${m.evidence_url}`);
         }
+        lines.push(...steps);
       } else if (p.verdict === "unknown") {
-        lines.push(`? UNKNOWN  ${name} (${p.reason ?? "cannot_evaluate"})`);
+        lines.push(`? UNKNOWN  ${name} (${p.reason ?? "cannot_evaluate"})`, ...steps);
+      } else if (steps.length) {
+        // This version did not match, but for example other versions of the package are reported.
+        lines.push(`· NOTE     ${name}`, ...steps);
       }
     }
     const usage = scan.advisories.result.usage;

@@ -179,6 +179,17 @@ Plug'n'Play), are reported as
 Yarn 1 installs packages that its lockfile does not list, even with `--frozen-lockfile`. The scan compares `yarn.lock`
 with the `package.json` files of the project and its workspaces, and reports missing entries as `yarn_lock_incomplete`.
 
+### What to do about a result
+
+When the API sends them, the report also lists steps for a package: remove it, upgrade it, restrict it, or
+verify it first. Each step names the versions and the source it rests on, where there are any. With `--json`
+they are in `recommended_action` and `actions` of each package. An API that does not send them changes
+nothing else in the output.
+
+Steps are suggestions based on the records that were compared. They do not change the exit code. An
+`Upgrade` step means the records name that version as fixed, and no steps means nothing was suggested;
+neither is a statement that a version is safe.
+
 ### What is sent
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings
