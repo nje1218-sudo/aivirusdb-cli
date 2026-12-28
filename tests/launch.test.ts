@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MAX_MCP_SERVERS, hasCredentialLiteral, redact, scanMcpConfig, scanPermissions, scanSkillFile } from "../src/engine/index.js";
-import { splitCommands } from "../src/engine/launch.js";
+import { CERTAIN, TAKES_VALUE, splitCommands } from "../src/engine/launch.js";
 
 const scan = (server: unknown) => scanMcpConfig("mcp.json", JSON.stringify({ mcpServers: { x: server } }));
 const names = async (command: unknown, ...args: string[]) => (await scan({ command, args })).packages.map((p) => `${p.ecosystem} ${p.name}@${p.version ?? ""}`);
@@ -113,13 +113,20 @@ describe("packages started by an MCP server", () => {
   });
 
   it("is only sure of the common options, written in full", async () => {
-    for (const line of ["npm exec --yes true bad@1.0.0", "npx --no-fund true bad@1.0.0", "npx --color always bad@1.0.0", "npx --color bad@1.0.0", "pnpm dlx --color true bad@1.0.0", "npm exec --init.author.url --otp bad@1.0.0 good@1.0.0",
+    for (const line of ["npm exec --yes true bad@1.0.0", "npx --no-fund true bad@1.0.0", "npx --color always bad@1.0.0", "pnpm --ignore-scripts true add bad@1.0.0", "yarn --offline true add bad@1.0.0", "bun --silent true x bad@1.0.0", "pnpm dlx --color true bad@1.0.0", "npm exec --init.author.url --otp bad@1.0.0 good@1.0.0",
       "npm exec --local-address --also bad good@1.0.0", "npx --cache --yes good@1.0.0", "npx --shell ./x.sh good@1.0.0", "npx --script-shell=./x.sh good@1.0.0", "npm i --otp --yes bad good@1.0.0", "uvx --no-binary bad==1.0 good==1.0",
-      "uvx -qw good==1.0 bad==1.0", "uvx -qp 3.12 bad==1.0", "uvx -wbad==1.0 good==1.0", "uv -q --no-binary x tool run good==1.0", "pip install --pyth x good==1.0", "pipx run --verb good==1.0", "bunx --smol x good@1.0.0"]) {
+      "uvx -qw good==1.0 bad==1.0", "uvx -qp 3.12 bad==1.0", "uvx -wbad==1.0 good==1.0", "uv -q --no-binary x tool run good==1.0", "pip install --pyth x good==1.0", "pipx run --verb good==1.0", "bunx --smol x good@1.0.0", "bunx -d bad@1.0.0 good@1.0.0", "npx --no x -p bad@1.0.0 y", "npx --no-audit x -p bad@1.0.0 y", "npx -y=true good@1.0.0", "npx --quiet=true good@1.0.0", "npx --cache ./c --offline good@1.0.0",
+      "npm --omit --include exec --userconfig --include bad@1.0.0"]) {
       expect((await scan({ command: line })).not_compared, line).toContainEqual({ location: "mcp.json#x", reason: "PACKAGE_UNIDENTIFIED" });
     }
+    // The two lists must agree on which options take a word.
+    for (const [tool, { switches, values }] of Object.entries(CERTAIN) as [keyof typeof CERTAIN, (typeof CERTAIN)["npx"]][]) {
+      expect([...switches].filter((o) => values.has(o) || TAKES_VALUE[tool].has(o)), tool).toEqual([]);
+      expect([...values].filter((o) => !TAKES_VALUE[tool].has(o)), tool).toEqual([]);
+    }
+    expect(await names("npm", "install", "--", "good@1.0.0", "--prefix", "bad@1.0.1")).toEqual(["npm good@1.0.0", ...NPM]);
     for (const line of ["npx -y a@1.0.0 --port 3000 --color true", "npx --yes --quiet a@1.0.0", "npx --package=a@1.0.0 b -x", "npx -p a@1.0.0 -- b", "npm exec --yes --package a@1.0.0 -- b --foo", "npx --prefer-offline --registry https://registry.npmjs.org a@1.0.0",
-      "npm install -g --no-audit a@1.0.0", "pnpm dlx a@1.0.0", "pnpm --package=a@1.0.0 dlx b", "bunx --bun a@1.0.0", "bun x a@1.0.0", "yarn dlx -q a@1.0.0", "uvx --from a==1.0 b --transport stdio", "uvx --python 3.12 --with b==1.0 a==1.0", "uvx -p3.12 a==1.0", "uvx --refresh --isolated a==1.0",
+      "npm install -g --no-audit --omit=dev a@1.0.0", "npx --color=false a@1.0.0", "pnpm --filter srv dlx a@1.0.0", "uv run --active --all-extras --with a==1.0 s.py", "uvx --color never a==1.0", "pnpm dlx a@1.0.0", "pnpm --package=a@1.0.0 dlx b", "bunx --bun a@1.0.0", "bun x a@1.0.0", "bunx -y a@1.0.0", "yarn dlx -q a@1.0.0", "uvx --from a==1.0 b --transport stdio", "uvx --python 3.12 --with b==1.0 a==1.0", "uvx -p3.12 a==1.0", "uvx --refresh --isolated a==1.0",
       "uv tool run a==1.0", "uv --directory /srv run --with a==1.0 s.py", "uv run --with a==1.0 python -m s --foo", "pip install -q --no-cache-dir a==1.0", "pipx run --spec a==1.0 b"]) {
       expect(ids(await scan({ command: line })), line).toEqual([]);
     }
@@ -147,7 +154,10 @@ describe("packages started by an MCP server", () => {
   it("finds credentials written in headers (MCP002)", async () => {
     for (const headers of [{ Authorization: "Bearer abc123def456xyz" }, { "X-Api-Key": "sk_live_abcdef1234567890" }, { "X-API-Key": "0f8fad5bd9cb469fa16570867728" }]) expect(ids(await scan({ url: "https://h.invalid", headers })), JSON.stringify(headers)).toEqual(["MCP002"]);
     for (const headers of [{ Authorization: "Bearer ${TOKEN}" }, { Accept: "application/json, text/event-stream" }, { "X-Tenant-Id": "0f8fad5b-d9cb-469f-a165-70867728950e" }, { Authorization: "Bearer <your-token-here-123>" }]) expect(ids(await scan({ url: "https://h.invalid", headers })), JSON.stringify(headers)).toEqual([]);
-    for (const [k, v, found] of [["PGPASSWORD", "hunter2", true], ["DB_PASSWORD", "correcthorsebattery", true], ["CLIENT_SECRET", "abcdefgh", true], ["DB_PASSWORD", "${DB_PASSWORD}", false], ["DB_PASSWORD", "<password>", false], ["DB_PASSWORD", "your-password", false], ["DB_PASSWORD", "", false], ["PWD", "/srv/app", false], ["USE_PASSWORD", "false", false]] as const) {
+    for (const [k, v, found] of [["PGPASSWORD", "hunter2", true], ["DB_PASSWORD", "correcthorsebattery", true], ["CLIENT_SECRET", "abcdefgh", true], ["DB_PASSWORD", "${DB_PASSWORD}", false], ["DB_PASSWORD", "<password>", false], ["DB_PASSWORD", "your-password", false], ["DB_PASSWORD", "", false], ["PWD", "/srv/app", false], ["USE_PASSWORD", "false", false], ["POSTGRES_PASSWORD", "postgres", true],
+      ["OP_PASSWORD", "op://vault/item/password", false], ["AWS_SECRET", "arn:aws:secretsmanager:x", false], ["VAULT_SECRET", "kv/data/app", false], ["AZURE_CLIENT_SECRET", "@Microsoft.KeyVault(x)", false], ["NEXTAUTH_SECRET", "env:NEXTAUTH_SECRET", false],
+      ["DB_PASSWORD", "/run/secrets/db", false], ["K8S_SECRET", "my-secret-name", false], ["SKIP_PASSWORD", "disabled", false], ["PASSWORD", "REDACTED", false],
+      ["DB_PASSWORD", "no-way-jose-2024", true], ["DB_PASSWORD", "/Xk29fLq8Zp", true], ["DB_PASSWORD", "Xk29/fLq8/Zp77", true], ["DB_PASSWORD", "postgres://u:hunter2@db/x", true], ["JWT_SECRET", "correct-horse-battery-staple", true]] as const) {
       expect(ids(await scan({ command: "node", args: ["s.js"], env: { [k]: v } })), `${k}=${v}`).toEqual(found ? ["MCP002"] : []);
     }
     expect(hasCredentialLiteral('{"PGPASSWORD":"hunter2"}')).toBe(true);
@@ -155,7 +165,7 @@ describe("packages started by an MCP server", () => {
     expect(redact("use Basic authentication for this")).toBe("use Basic authentication for this");
     expect(redact("-H 'Authorization: Bearer mysecrettokenvalue'")).not.toContain("mysecret");
     expect(ids(await scan({ command: "npm", args: ["exec", "a@1.0.0", "--port=3000"] }))).toEqual([]);
-    for (const o of ["--yes=true", "--cache=/tmp", "--registry=https://registry.npmjs.org", "--package=a@1.0.0", "-p=a@1.0.0", "--@s:registry=https://registry.npmjs.org", "--loglevel=error", "--no-update-notifier"]) expect(ids(await scan({ command: "npx", args: [o, "a@1.0.0"] })), o).toEqual([]);
+    for (const o of ["--yes=true", "--registry=https://registry.npmjs.org", "--package=a@1.0.0", "-p=a@1.0.0", "--@s:registry=https://registry.npmjs.org", "--loglevel=error", "--no-update-notifier"]) expect(ids(await scan({ command: "npx", args: [o, "a@1.0.0"] })), o).toEqual([]);
     expect(redact("Authorization: Basic dXNlcjpwYXNz")).not.toContain("dXNl");
     expect(ids(await scan({ command: "sh", args: ["-c", "npx --cal 'x'"] }))).toContain("MCP004");
     expect(hasCredentialLiteral('{"DB_PASSWORD": "abc123def456"}')).toBe(true);

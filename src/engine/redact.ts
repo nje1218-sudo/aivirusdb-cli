@@ -44,9 +44,18 @@ export function redact(text: string): string {
 /** `PGPASSWORD`, `DB_PASSWORD`, `client_secret`: the value is a secret whatever it looks like. */
 const SECRET_NAME = /(?:password|passwd|passphrase|_pwd|secret)$/i;
 /** `$VAR`, `<your-password>`, `{env:X}`, `changeme`, `true`: something that stands for a value. */
-const PLACEHOLDER = /^(?:[$<{%*]|your|change|replace|example|placeholder|insert|enter|todo|x{3}|(?:true|false|null|none|required|optional)$)/i;
+const PLACEHOLDER = /^(?:[$<{%*]|your|change|replace|example|placeholder|insert|enter|todo|x{3}|redacted|(?:none|not)[-_]set$|(?:true|false|null|none|required|optional|enabled|disabled|always|never|prompt)$)/i;
+/** Where the value is kept: `op://vault/item`, `env:NAME`, `/run/secrets/db`, `@Microsoft.KeyVault(…)`. */
+const REFERENCE = /^(?:[a-z][a-z0-9+.-]{0,30}:\/\/|(?:env|file|arn|cmd|op|vault|kv|keychain|secret|ssm|aws|gcp|azure):|@[\w.]{1,60}\()/i;
+/** `/run/secrets/db`, `kv/data/app`. A password can hold slashes too, but seldom only lower-case words before them. */
+const PATH = /^(?:[~.]{0,2}\/[a-z_.-]{2,40}\/|[a-z_.-]{2,40}\/[a-z0-9_.-]{1,40}\/)[\w./-]*$/;
 /** True when a setting with this name holds a password written out. */
-export const namedSecret = (name: string, value: string): boolean => SECRET_NAME.test(name.slice(-100)) && value.trim().length >= 6 && !/\s/.test(value.trim()) && !PLACEHOLDER.test(value.trim());
+export function namedSecret(name: string, raw: string): boolean {
+  const value = raw.trim(), kind = SECRET_NAME.exec(name.slice(-100))?.[0]!;
+  return !!kind && value.length >= 6 && !/\s/.test(value) && !PLACEHOLDER.test(value) && !PATH.test(value)
+    && (!REFERENCE.test(value) || /:\/\/[^/@]{0,200}:[^/@]{1,200}@/.test(value)) // `postgres://user:password@host` holds one
+    && !(/secret/i.test(kind) && /^[a-z]{1,40}(?:-[a-z]{1,40}){1,2}$/.test(value)); // `K8S_SECRET=my-secret` is a name
+}
 
 /** True when text holds a known token format. */
 export const hasToken = (text: string): boolean => SECRET_PATTERNS.some((p) => new RegExp(p.source, p.flags.replace("g", "")).test(text));

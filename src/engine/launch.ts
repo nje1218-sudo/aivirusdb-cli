@@ -77,21 +77,24 @@ const NPM_SWITCHES = words(`all allow-same-version audit bin-links browser color
  * Any other option before a package makes the name uncertain (see `certain`): add one here only after trying it.
  */
 const NPM_CERTAIN = [`-y --yes -q --quiet -s --silent -g --global -f --force -D --save-dev -E --save-exact --verbose --offline --prefer-offline
-  --prefer-online --ignore-scripts --legacy-peer-deps --no-audit --no-fund --no-save --no-progress --no-update-notifier --no-package-lock`,
-  "--package --registry --cache --prefix --userconfig --loglevel --fetch-timeout"];
+  --prefer-online --ignore-scripts --legacy-peer-deps --production --color --strict-ssl
+  --no --no-audit --no-fund --no-save --no-progress --no-update-notifier --no-package-lock`,
+  "--package --registry --prefix --userconfig --loglevel --fetch-timeout --omit --include"];
 const UV_CERTAIN = [`-q --quiet -v --verbose --isolated --refresh --offline --no-cache -n --no-config --no-project --no-sync --no-dev --frozen --locked
-  --no-progress --no-python-downloads --native-tls --system-certs --managed-python --reinstall -U --upgrade --system --preview --inexact -m --module -s --script`,
+  --no-progress --no-python-downloads --native-tls --system-certs --managed-python --reinstall -U --upgrade --system --preview --inexact -m --module -s --script
+  --active --all-extras --all-groups --all-packages --only-dev --no-env-file --compile-bytecode --no-editable --no-default-groups`,
   `--from --with -w --with-editable --with-requirements --python -p --directory --project --index --default-index --index-url -i --extra-index-url
-  --find-links -f --index-strategy --prerelease --python-preference --env-file --extra --group --package --cache-dir --config-file --exclude-newer`];
-const CERTAIN = Object.fromEntries(Object.entries({
+  --find-links -f --index-strategy --prerelease --python-preference --env-file --extra --group --package --cache-dir --config-file --exclude-newer --no-group --only-group
+  --link-mode --color --resolution`];
+export const CERTAIN = Object.fromEntries(Object.entries({
   npx: [`${NPM_CERTAIN[0]} --no-install`, `${NPM_CERTAIN[1]} -p -c --call`],
   npm: [NPM_CERTAIN[0]!, `${NPM_CERTAIN[1]} -c --call`],
-  pnpm: ["-s --silent -g --global -D --save-dev -E --save-exact -c --shell-mode --offline --prefer-offline --ignore-scripts", "--package --registry --allow-build --dir -C --prefix --reporter --loglevel"],
+  pnpm: ["-s --silent -g --global -D --save-dev -E --save-exact -P --save-prod -c --shell-mode --offline --prefer-offline --ignore-scripts", "--package --registry --allow-build --dir -C --prefix --filter -F --reporter --loglevel"],
   yarn: ["-q --quiet -s --silent -D --dev -E --exact --offline --ignore-scripts --non-interactive", "-p --package --cwd --registry"],
-  bun: ["--bun --silent --verbose --no-install -g --global -d --dev -E --exact --ignore-scripts", "-p --package --cwd --registry --minimum-release-age"],
+  bun: ["-y --bun --silent --verbose --no-install -g --global -E --exact --ignore-scripts", "-p --package --cwd --registry --minimum-release-age"],
   uv: UV_CERTAIN,
-  pip: ["-q --quiet -v --verbose -U --upgrade --user --pre --no-deps --no-cache-dir --no-input --force-reinstall --break-system-packages --disable-pip-version-check",
-    "-r --requirement -c --constraint -e --editable -t --target -i --index-url --extra-index-url -f --find-links"],
+  pip: ["-q --quiet -v --verbose -U --upgrade --user --pre --no-deps --no-cache-dir --no-input --force-reinstall --break-system-packages --disable-pip-version-check --no-warn-script-location",
+    "-r --requirement -c --constraint -e --editable -t --target -i --index-url --extra-index-url -f --find-links --root-user-action"],
   pipx: ["-q --quiet -v --verbose -f --force --no-cache --pypackages --system-site-packages --include-deps --fetch-missing-python", "--spec --python --index-url -i --pip-args --with --suffix --preinstall"],
 }).map(([tool, [switches, values]]) => [tool, { switches: words(switches!), values: words(values!) }])) as Record<Tool, { switches: Set<string>; values: Set<string> }>;
 type Tool = "npx" | "npm" | "pnpm" | "yarn" | "bun" | "uv" | "pip" | "pipx";
@@ -115,6 +118,8 @@ const NPM_OTHER = words(`access adduser add-user login logout audit bugs issues 
 const NPM_SHELL_SETTINGS = ["script-shell", "shell", "node-options"];
 /** npm subcommands that fetch the packages they name, with the spellings npm accepts. */
 const NPM_INSTALLS = words("install i add in ins inst insta instal isnt isnta isntal isntall install-test it link ln update up upgrade udpate");
+/** The same for pnpm, Yarn and Bun, with the words that start or create a package. */
+const PROJECT_FETCHES = words("add a install i link ln update up upgrade dlx x global create init c");
 const BUN_VALUES = words(`-p --package --registry --cwd -c --config --backend --cache-dir --omit --filter --cafile --ca --minimum-release-age --network-concurrency --concurrent-scripts --linker --env-file --cpu --os --shell -r --preload
   --elide-lines -F --watch-kill-signal --require --import --cpu-prof-name --cpu-prof-dir --cpu-prof-interval --heap-prof-name --heap-prof-dir
   --heap-prof-interval --install --port --conditions --fetch-preconnect --max-http-header-size --dns-result-order --redirect-warnings
@@ -148,6 +153,11 @@ const SWITCHES = words(`--isolated --lfs --version --upgrade --reinstall --compi
   --trace-deprecation --pending-deprecation --zero-fill-buffers --use-system-ca --use-openssl-ca --use-bundled-ca --preserve-symlinks
   --preserve-symlinks-main --analyze --only-missing --yarn --save-text-lockfile --pure-lockfile --flat --har --prod`);
 const PIPX_VALUES = words("--spec --python --pip-args --index-url -i --with --backend --suffix --preinstall");
+/** Which options the parsing below gives the next word to. */
+export const TAKES_VALUE: Record<Tool, Set<string>> = {
+  npx: new Set([...NPM_VALUES].map((v) => (v.length > 1 ? `--${v}` : `-${v}`))), npm: new Set([...NPM_VALUES].map((v) => (v.length > 1 ? `--${v}` : `-${v}`))),
+  pnpm: PNPM_VALUES, yarn: YARN_VALUES, bun: BUN_VALUES, uv: UV_VALUES, pip: PIP_VALUES, pipx: PIPX_VALUES,
+};
 /** `docker run` options that take no value; every other one does. */
 const DOCKER_SWITCHES = words("--detach --help --init --interactive --no-healthcheck --oom-kill-disable --privileged --publish-all --quiet --read-only --rm --sig-proxy --tty --use-api-socket --no-hosts --replace --tls-verify --rmi --env-host");
 const DOCKER_SHORT_SWITCHES = "ditPq";
@@ -418,6 +428,8 @@ function installs(ctx: Context, family: Family, tool: Tool, args: string[], from
   certain(ctx, tool, args, from, true);
   for (let i = from; i < args.length;) {
     i = walk(args, i, takesValue, see);
+    // After `--` every word is a package, whatever it looks like.
+    if (args[i - 1] === "--") { for (; i < args.length; i++) specs.push(args[i]!); break; }
     if (i < args.length) specs.push(args[i++]!);
   }
   for (const spec of specs) addSpec(ctx, family, spec, other);
@@ -436,11 +448,14 @@ function certain(ctx: Context, tool: Tool, args: string[], from: number, all = f
     if (!arg.startsWith("-")) { if (all) continue; return; }
     const eq = arg.indexOf("="), name = eq < 0 ? arg : arg.slice(0, eq), value = eq < 0 ? next : arg.slice(eq + 1);
     if (switches.has(name)) {
+      // npx passes over the word after `--no-…`, so an option after that word is npm's own: `npx --no x -p pkg`.
+      const passedOver = tool === "npx" && eq < 0 && /^--no(?!-install$)/.test(name) && !next?.startsWith("-") && args[i + 2]?.startsWith("-");
       // npm and pnpm take these words, and only these, as the value of a switch. Whether they do depends on the switch.
-      if (eq < 0 ? !/^(?:true|false|null|always)$/.test(next ?? "") : /^(?:true|false)$/.test(value!)) continue;
+      // `-q`, `--quiet` and the like stand for another option with a value, so `=true` after them is a word of its own.
+      if (!passedOver && (eq < 0 ? !/^(?:true|false|null|always)$/.test(next ?? "") : /^(?:true|false)$/.test(value!) && /^--(?!quiet|silent|verbose)/.test(name))) continue;
     } else if (values.has(name) || (name.length <= 200 && eq > 0 && /^--(?:@[^:/]+:|config\.)registry$/.test(name))) {
-      if (eq > 0) continue;
-      if (next !== undefined && !next.startsWith("-")) { i++; continue; }
+      if (eq > 0) { if (name.startsWith("--") || (tool === "npx" && name === "-p")) continue; }
+      else if (next !== undefined && !next.startsWith("-")) { i++; continue; }
     } else if (tool === "uv" && /^-p\d[\d.]{0,10}$/.test(arg)) continue; // `-p3.12`
     ctx.launch.unidentified = true;
     return;
@@ -604,6 +619,7 @@ function command(ctx: Context, tokens: string[], depth: number): void {
   } else if (base === "npx" || base === "pnpx") rest = runner(ctx, args, 0, base === "npx" ? npmTakesValue(ctx, true) : inSet(PNPM_VALUES, ctx), depth, base === "npx" ? "npx" : "pnpm");
   else if (base === "bunx") rest = runner(ctx, args, 0, inSet(BUN_VALUES, ctx), depth, "bun");
   else if (base === "npm") {
+    if (args.some((a) => a === "exec" || a === "x" || NPM_INSTALLS.has(a))) certain(ctx, "npm", args, 0);
     const at = walk(args, 0, npmTakesValue(ctx), (flag, value) => { if (unclear(flag, value, true)) ctx.launch.unidentified = true; if (!scopedRegistry(ctx, flag, value) && NPM_REGISTRY.test(flag) && otherRegistry(flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
     const sub = args[at] ?? "";
     if (["exec", "x"].includes(sub)) rest = runner(ctx, [...args.slice(0, at), ...args.slice(at + 1)], 0, npmTakesValue(ctx), depth, "npm") + 1;
@@ -613,6 +629,8 @@ function command(ctx: Context, tokens: string[], depth: number): void {
   } else if (base === "pnpm" || base === "yarn" || base === "bun") {
     const values = base === "pnpm" ? PNPM_VALUES : base === "yarn" ? YARN_VALUES : BUN_VALUES;
     const at = walk(args, 0, inSet(values, ctx), (flag, value) => { if (otherRegistry(flag, value) && flag !== "-i" && flag !== "-f" && !scopedRegistry(ctx, flag, value)) setEnv(ctx, "npm_config_registry", "option"); });
+    // `pnpm --offline true add pkg`: a misread option hides the subcommand. It only matters when a word can fetch a package.
+    if (args.some((a) => PROJECT_FETCHES.has(a))) certain(ctx, base, args, 0);
     const sub = args[at] ?? "", without = [...args.slice(0, at), ...args.slice(at + 1)];
     if (sub === "dlx" || (sub === "x" && base === "bun")) rest = runner(ctx, without, 0, inSet(values, ctx), depth, base) + 1;
     else if (["add", "a", "install", "i", "link", "ln", "update", "up", "upgrade"].includes(sub)) { installs(ctx, "npm", base, args, at + 1, inSet(values, ctx)); return; }
