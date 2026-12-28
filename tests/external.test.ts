@@ -92,8 +92,10 @@ describe("external advisories", () => {
     const open = await run([external("low")], ["--format", "github"], report);
     expect([open.code, open.out.includes("MAL-2026-1"), open.summary.includes("MAL-2026-1"), open.summary.includes("⚠️")]).toEqual([0, true, true, true]);
     expect((await run([external("low")], ["--strict"], report)).code).toBe(1);
-    const list = (status: string) => run([external("low")], ["--strict"], {}, { records: 1, malicious_packages: { status } });
-    expect([(await list("unavailable")).code, (await list("checked")).code]).toEqual([1, 0]);
+    const list = (malicious_packages: object) => run([external("low")], ["--strict"], {}, { records: 1, malicious_packages });
+    expect((await list({ status: "unavailable", ecosystems: [] })).code).toBe(1);
+    expect((await list({ status: "checked", ecosystems: ["pypi"] })).code).toBe(1);
+    expect((await list({ status: "checked", ecosystems: ["npm", "pypi"] })).code).toBe(0);
   });
 
   it("refuses a level it does not know", async () => {

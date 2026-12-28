@@ -35,6 +35,8 @@ export interface PackageResult extends Handling {
   omitted_matches?: number;
   /** Malicious-package reports the API could not decide about, for a package that is affected by something else. */
   unconfirmed_reports?: { id: string; url: string }[];
+  /** Added by the CLI: the API answered without the public malicious-package list for this registry. */
+  malicious_list_not_compared?: true;
   /** Added by the CLI: the scanned files that name this package. */
   locations?: { path: string; line?: number }[];
 }
@@ -43,8 +45,6 @@ export interface LookupResult {
   packages: PackageResult[];
   usage?: { period: string; calls: number; quota: number };
   dataset?: { records: number; observed_at: string | null };
-  /** Added by the CLI: at least one batch was answered without the public malicious-package list. */
-  malicious_list_unavailable?: true;
   /** Added by the CLI: why some packages got no answer. Absent when every package was answered. */
   incomplete?: string;
 }
@@ -79,7 +79,7 @@ export async function lookupPackages(packages: PackageRef[], options: LookupOpti
     try {
       const { packages: answers, ...rest } = await requestBatch(url, wanted.slice(i, i + BATCH_SIZE), options);
       result.packages.push(...answers);
-      Object.assign(result, rest); // malicious_list_unavailable stays once a batch sets it
+      Object.assign(result, rest);
     } catch (e) {
       if (i === 0) throw e;
       result.incomplete = e instanceof ApiError ? e.code : "api_failed";
@@ -148,12 +148,18 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
   try { data = await readJson(response); } catch { throw new ApiError("api_response_invalid"); }
   if (!isObject(data) || !Array.isArray(data.packages)) throw new ApiError("api_response_invalid");
   const { usage, dataset } = data;
+  const answers = answersFor(packages, data.packages.map(readResult).filter(p => p !== undefined));
+  const list = isObject(dataset) && isObject(dataset.malicious_packages) ? dataset.malicious_packages : undefined;
+  for (const p of answers) {
+    const { ecosystem } = p.package;
+    if ((ecosystem === "npm" || ecosystem === "pypi") && (list?.status === "unavailable"
+      || (list?.status === "checked" && Array.isArray(list.ecosystems) && !list.ecosystems.includes(ecosystem)))) p.malicious_list_not_compared = true;
+  }
   return {
-    packages: answersFor(packages, data.packages.map(readResult).filter(p => p !== undefined)),
+    packages: answers,
     ...(isObject(usage) && Number.isFinite(usage.calls) && Number.isFinite(usage.quota)
       ? { usage: { period: str(usage.period, 20) ?? "", calls: usage.calls as number, quota: usage.quota as number } } : {}),
     ...(isObject(dataset) && Number.isFinite(dataset.records) ? { dataset: { records: dataset.records as number, observed_at: str(dataset.observed_at, 40) ?? null } } : {}),
-    ...(isObject(dataset) && isObject(dataset.malicious_packages) && dataset.malicious_packages.status === "unavailable" ? { malicious_list_unavailable: true } : {}),
   };
 }
 

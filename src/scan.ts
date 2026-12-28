@@ -229,7 +229,7 @@ export interface Thresholds { failOn: Level; external: Level }
 
 /** A public vulnerability advisory that AIVirusDB has not reviewed. The API marks these; a malicious-package report never is one. */
 export const isExternal = (m: Match): boolean =>
-  m.reviewed === false && m.source === "osv.dev" && ![m.id, ...m.advisory_ids].some(id => /^MAL-/i.test(id));
+  m.reviewed === false && m.source === "osv.dev" && ![m.id, ...m.advisory_ids].some(id => /\bMAL-/i.test(id));
 
 /** True when this match alone fails the run. Without a known severity it counts as high. */
 export function matchFails(m: Match, { failOn, external }: Thresholds): boolean {
@@ -249,8 +249,7 @@ const affectedPackages = (scan: ProjectScan) =>
 
 /** Affected packages of which the API could not say whether they are reported as malicious. Without another match these would be `unknown`. */
 function undecidedPackages(scan: ProjectScan): string[] {
-  const unavailable = scan.advisories.status === "checked" && scan.advisories.result.malicious_list_unavailable;
-  return affectedPackages(scan).filter(p => unavailable || p.unconfirmed_reports?.length)
+  return affectedPackages(scan).filter(p => p.malicious_list_not_compared || p.unconfirmed_reports?.length)
     .map(p => `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}${p.unconfirmed_reports ? ` (${p.unconfirmed_reports.map(r => r.id).join(" ")})` : ""}`);
 }
 
