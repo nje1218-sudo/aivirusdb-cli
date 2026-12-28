@@ -33,6 +33,8 @@ export interface PackageResult extends Handling {
   matches: Match[];
   /** Further advisories for this version that the API counted but did not list. */
   omitted_matches?: number;
+  /** Malicious-package reports the API could not decide about, for a package that is affected by something else. */
+  unconfirmed_reports?: { id: string; url: string }[];
   /** Added by the CLI: the scanned files that name this package. */
   locations?: { path: string; line?: number }[];
 }
@@ -41,6 +43,8 @@ export interface LookupResult {
   packages: PackageResult[];
   usage?: { period: string; calls: number; quota: number };
   dataset?: { records: number; observed_at: string | null };
+  /** Added by the CLI: at least one batch was answered without the public malicious-package list. */
+  malicious_list_unavailable?: true;
   /** Added by the CLI: why some packages got no answer. Absent when every package was answered. */
   incomplete?: string;
 }
@@ -75,7 +79,7 @@ export async function lookupPackages(packages: PackageRef[], options: LookupOpti
     try {
       const { packages: answers, ...rest } = await requestBatch(url, wanted.slice(i, i + BATCH_SIZE), options);
       result.packages.push(...answers);
-      Object.assign(result, rest);
+      Object.assign(result, rest); // malicious_list_unavailable stays once a batch sets it
     } catch (e) {
       if (i === 0) throw e;
       result.incomplete = e instanceof ApiError ? e.code : "api_failed";
@@ -149,6 +153,7 @@ async function requestBatch(url: string, packages: PackageRef[], options: Lookup
     ...(isObject(usage) && Number.isFinite(usage.calls) && Number.isFinite(usage.quota)
       ? { usage: { period: str(usage.period, 20) ?? "", calls: usage.calls as number, quota: usage.quota as number } } : {}),
     ...(isObject(dataset) && Number.isFinite(dataset.records) ? { dataset: { records: dataset.records as number, observed_at: str(dataset.observed_at, 40) ?? null } } : {}),
+    ...(isObject(dataset) && isObject(dataset.malicious_packages) && dataset.malicious_packages.status === "unavailable" ? { malicious_list_unavailable: true } : {}),
   };
 }
 
@@ -176,12 +181,15 @@ function readResult(raw: unknown): PackageResult | undefined {
     ...(str(m.source, 100) ? { source: str(m.source, 100) } : {}),
     ...(m.reviewed === false ? { reviewed: false } : {}),
   }));
+  const unconfirmed = (Array.isArray(raw.unconfirmed_reports) ? raw.unconfirmed_reports : []).filter(isObject)
+    .map(r => ({ id: str(r.id, 200) ?? "no-id", url: safeUrl(r.url) ? r.url : "" })).slice(0, 20);
   // Still a finding, so it must show up and count.
   if (raw.verdict === "affected" && matches.length === 0) matches.push({ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null });
   return {
     package: { ecosystem: str(ecosystem, 40) ?? "", name, ...(typeof version === "string" ? { version } : {}), ...(typeof source === "string" ? { source } : {}) },
     verdict: raw.verdict as PackageResult["verdict"], ...(str(raw.reason, 200) ? { reason: str(raw.reason, 200) } : {}),
     risk_score: Number.isFinite(raw.risk_score) ? raw.risk_score as number : 0, matches,
-    ...(Number.isSafeInteger(raw.omitted_matches) && raw.omitted_matches as number > 0 ? { omitted_matches: raw.omitted_matches as number } : {}), ...readHandling(raw),
+    ...(Number.isSafeInteger(raw.omitted_matches) && raw.omitted_matches as number > 0 ? { omitted_matches: raw.omitted_matches as number } : {}),
+    ...(unconfirmed.length ? { unconfirmed_reports: unconfirmed } : {}), ...readHandling(raw),
   };
 }

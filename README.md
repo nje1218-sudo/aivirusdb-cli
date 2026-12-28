@@ -68,6 +68,7 @@ exits `1`, and prints the reason, when any of these is true:
 - there were packages to look up and the lookup was skipped (including no API key), failed (including
   a used-up monthly quota) or answered only some of them;
 - a package result is `unknown`, for example because the version is not pinned;
+- an affected package could not be fully compared with malicious-package reports;
 - a file or folder was not read: too large, unreadable, nested too deep, a lockfile that is a symlink,
   a folder linked from outside the scanned folder, or over the file count or total size limit;
 - a lockfile has a format the scanner does not support: `bun.lock`, `bun.lockb`, `pdm.lock` or `pylock.toml`;

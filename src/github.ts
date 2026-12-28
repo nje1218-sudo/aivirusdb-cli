@@ -6,7 +6,7 @@ import { actionLines, actionsHeading, omittedNote, orderedActions, sources, vers
 import { isLockfile } from "./discover.js";
 import { isSettingsFile } from "./lockfiles/registry.js";
 import { lockfileLine, lookupWarning } from "./format.js";
-import { elsewhereNote, externalNote, isExternal, matchFails, matchNotes, nothingChecked, omittedMatches, serversNote, type ProjectScan, type Thresholds } from "./scan.js";
+import { elsewhereNote, externalNote, isExternal, matchFails, matchNotes, nothingChecked, omittedMatches, serversNote, undecidedNote, type ProjectScan, type Thresholds } from "./scan.js";
 import { oneLine, visible } from "./text.js";
 import type { Severity } from "./engine/index.js";
 
@@ -57,6 +57,8 @@ export function annotations(scan: ProjectScan, thresholds: Thresholds, pathPrefi
   if (warning) out.push(`::warning title=AIVirusDB advisory lookup incomplete::${escapeData(warning)}`);
   const nothing = nothingChecked(scan);
   if (nothing) out.push(`::warning title=AIVirusDB dependencies not checked::${escapeData(nothing)}`);
+  const undecided = undecidedNote(scan);
+  if (undecided) out.push(`::warning title=AIVirusDB malicious-package check incomplete::${escapeData(undecided)}`);
   for (const { path, why } of unreadLockfiles(scan)) {
     out.push(`::warning file=${escapeProperty(pathPrefix + path)},title=AIVirusDB lockfile not fully checked::${escapeData(`${why}. Packages that could not be read were not checked.`)}`);
   }
@@ -134,11 +136,11 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, thresholds: 
     }
   }
   const files = scan.reports.filter(r => r.target_kind !== "permission_set").length;
-  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), external = externalNote(scan, thresholds), unread = unreadLockfiles(scan);
+  const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), external = externalNote(scan, thresholds), undecided = undecidedNote(scan), unread = unreadLockfiles(scan);
   // With --lockfiles, a check mark means that the dependencies were looked up.
   const partial = scan.mcp_elsewhere.length > 0 || !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
   const lines = [
-    `## AIVirusDB scan ${failed ? "❌" : warning || partial || external ? "⚠️" : "✅"}`,
+    `## AIVirusDB scan ${failed ? "❌" : warning || partial || external || undecided ? "⚠️" : "✅"}`,
     "",
     `Rules \`${scan.rules_version}\` · ${files} file(s) checked · fail on \`${thresholds.failOn}\` · external advisories \`${thresholds.external}\``,
     "",
@@ -151,6 +153,7 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, thresholds: 
   if (warning) lines.push(`> **Warning:** ${code(warning)}`, "");
   if (nothing) lines.push(`> **Warning:** ${code(nothing)}`, "");
   if (elsewhere) lines.push(`> **Note:** ${code(elsewhere)}`, "");
+  if (undecided) lines.push(`> **Warning:** ${code(undecided)}`, "");
   if (external) lines.push(`> **Note:** ${code(external)}`, "");
   const servers = serversNote(scan);
   if (servers) lines.push(`${servers}.`, "");

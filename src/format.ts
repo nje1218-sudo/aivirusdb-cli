@@ -1,6 +1,6 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
-import { elsewhereNote, externalNote, includesNotRead, isExternal, lookupProblem, matchNotes, nothingChecked, omittedMatches, serversNote, type ProjectScan, type Thresholds } from "./scan.js";
+import { elsewhereNote, externalNote, includesNotRead, isExternal, lookupProblem, matchNotes, nothingChecked, omittedMatches, serversNote, undecidedNote, type ProjectScan, type Thresholds } from "./scan.js";
 import { oneLine } from "./text.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
@@ -79,6 +79,8 @@ export function formatText(scan: ProjectScan, thresholds: Thresholds): string {
   if (warning) lines.push(`! WARNING: ${warning}`);
   const nothing = nothingChecked(scan);
   if (nothing) lines.push(`! WARNING: ${nothing}`);
+  const undecided = undecidedNote(scan);
+  if (undecided) lines.push(`! WARNING: ${undecided}`);
   const elsewhere = elsewhereNote(scan);
   if (elsewhere) lines.push(`! ${elsewhere}`);
   const servers = serversNote(scan);

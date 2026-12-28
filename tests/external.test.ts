@@ -19,12 +19,12 @@ const ours = { id: "AIV-1", title: "Known flaw", advisory_ids: ["CVE-0000-0001"]
 const malicious = { id: "MAL-0000-1", title: "Malicious code in demo-mcp (npm)", advisory_ids: ["MAL-0000-1"], severity: "critical",
   evidence_url: "https://osv.dev/vulnerability/MAL-0000-1", source: "openssf-malicious-packages" };
 
-async function run(matches: object[], args: string[] = [], extra: object = {}) {
+async function run(matches: object[], args: string[] = [], extra: object = {}, dataset?: object) {
   await writeFile(join(root, ".mcp.json"), JSON.stringify({ mcpServers: { demo: { command: "npx", args: ["-y", "demo-mcp@1.0.0"] } } }));
   const out: string[] = [], err: string[] = [], summary = join(root, "summary.txt");
   await writeFile(summary, "");
   const fetch: Fetch = async (_url, init) => Response.json({
-    packages: JSON.parse(String(init.body)).packages.map((p: object) => ({ package: p, verdict: "affected", risk_score: 0, matches, ...extra })),
+    packages: JSON.parse(String(init.body)).packages.map((p: object) => ({ package: p, verdict: "affected", risk_score: 0, matches, ...extra })), ...(dataset ? { dataset } : {}),
   });
   const code = await main(["scan", root, ...args], { out: s => out.push(s), err: s => err.push(s), env: { AIVIRUSDB_API_KEY: KEY, GITHUB_STEP_SUMMARY: summary }, fetch });
   return { code, out: out.join("\n"), err: err.join("\n"), summary: await readFile(summary, "utf8") };
@@ -47,6 +47,10 @@ describe("external advisories", () => {
       expect((await run([external("low"), match])).code).toBe(1);
       expect((await run([match], ["--fail-on", "none", "--fail-on-external", "low"])).code).toBe(0);
     }
+    // A mark on anything but a public vulnerability advisory changes nothing.
+    for (const match of [{ ...malicious, reviewed: false }, { ...ours, reviewed: false }, external("low", { advisory_ids: ["MAL-1"], severity: "critical" }), { reviewed: false }]) {
+      expect((await run([match])).code).toBe(1);
+    }
     // Only the API's own mark makes a match external.
     for (const reviewed of [undefined, true, "false", null, 0]) expect((await run([external("high", { reviewed })])).code).toBe(1);
   });
@@ -58,8 +62,9 @@ describe("external advisories", () => {
     expect(out).toContain("Named as fixed: 1.2.0; 2.1.0");
     expect(out).toContain("✖ ADVISORY CVE-0000-0001");
     expect(out).toContain("3 more advisories for this version are not listed.");
-    expect(out).toContain("1 package(s) have public advisories that AIVirusDB has not reviewed. They do not fail the run");
-    expect((await run([external("high")], ["--fail-on-external", "critical"])).out).not.toContain("They do not fail the run");
+    expect(out).toContain("1 package(s) have public advisories that AIVirusDB has not reviewed and that do not fail the run");
+    expect((await run([external("high")], ["--fail-on-external", "critical"])).out).toContain("The level for them is critical");
+    expect((await run([external("high")], ["--fail-on-external", "high"])).out).not.toContain("do not fail the run");
     expect((await run([ours])).out).not.toContain("not reviewed");
   });
 
@@ -78,8 +83,17 @@ describe("external advisories", () => {
     const { packages } = JSON.parse((await run([external("high")], ["--json"], { omitted_matches: 2 })).out).advisories.result;
     expect(packages[0]).toMatchObject({ omitted_matches: 2, matches: [{ source: "osv.dev", reviewed: false, fixed_versions: ["1.2.0", "2.1.0"] }] });
     const odd = await run([external("high", { source: "x\n::error::boo", fixed_versions: ["1\n::error::boo", 5, "", "<img src=x>"] })], ["--format", "github"], { omitted_matches: -1 });
-    expect(odd.out).not.toMatch(/^::error/m);
+    expect(odd.out).not.toMatch(/^::error::/m);
     expect(odd.summary).not.toContain("<img");
+  });
+
+  it("do not cover up a malicious-package check that was left open", async () => {
+    const report = { unconfirmed_reports: [{ id: "MAL-2026-1", url: "https://osv.dev/vulnerability/MAL-2026-1" }] };
+    const open = await run([external("low")], ["--format", "github"], report);
+    expect([open.code, open.out.includes("MAL-2026-1"), open.summary.includes("MAL-2026-1"), open.summary.includes("⚠️")]).toEqual([0, true, true, true]);
+    expect((await run([external("low")], ["--strict"], report)).code).toBe(1);
+    const list = (status: string) => run([external("low")], ["--strict"], {}, { records: 1, malicious_packages: { status } });
+    expect([(await list("unavailable")).code, (await list("checked")).code]).toEqual([1, 0]);
   });
 
   it("refuses a level it does not know", async () => {

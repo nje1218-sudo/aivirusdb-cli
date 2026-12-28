@@ -42,7 +42,7 @@ export interface ProjectScan {
   /** Present only with --lockfiles. */
   lockfiles?: LockfileSummary;
   /** Why the check is incomplete; empty when it is complete. --strict fails on any entry. */
-  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed" | "mcp_not_identified" | "no_lockfile"; detail: string }[];
+  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "malicious_check" | "not_read" | "not_parsed" | "mcp_not_identified" | "no_lockfile"; detail: string }[];
   /** Present only when files were offered for sharing (--share). */
   samples?: ShareResult[];
 }
@@ -196,6 +196,10 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
     out.push({ reason: "unknown_verdict", detail: `${unknown.length} package(s) with an unknown result: `
       + examples(unknown.map(p => `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`)) });
   }
+  const undecided = undecidedPackages(scan);
+  if (undecided.length) {
+    out.push({ reason: "malicious_check", detail: `${undecided.length} affected package(s) not fully compared with malicious-package reports: ${examples(undecided)}` });
+  }
   if (scan.skipped.length) {
     out.push({ reason: "not_read", detail: `${scan.skipped.length} file(s) or folder(s) not read: ${examples(scan.skipped.map(s => `${s.path} (${s.reason})`))}` });
   }
@@ -223,8 +227,9 @@ export type Level = Severity | "none";
  */
 export interface Thresholds { failOn: Level; external: Level }
 
-/** A public advisory that AIVirusDB has not reviewed. The API marks these. */
-export const isExternal = (m: Match): boolean => m.reviewed === false;
+/** A public vulnerability advisory that AIVirusDB has not reviewed. The API marks these; a malicious-package report never is one. */
+export const isExternal = (m: Match): boolean =>
+  m.reviewed === false && m.source === "osv.dev" && ![m.id, ...m.advisory_ids].some(id => /^MAL-/i.test(id));
 
 /** True when this match alone fails the run. Without a known severity it counts as high. */
 export function matchFails(m: Match, { failOn, external }: Thresholds): boolean {
@@ -242,10 +247,25 @@ export function exceedsThreshold(scan: ProjectScan, thresholds: Thresholds): boo
 const affectedPackages = (scan: ProjectScan) =>
   scan.advisories.status === "checked" ? scan.advisories.result.packages.filter(p => p.verdict === "affected") : [];
 
-/** Says that external advisories were found but did not count; null when there are none, or when the user set a level for them. */
-export function externalNote(scan: ProjectScan, { external }: Thresholds): string | null {
-  const n = external === "none" ? affectedPackages(scan).filter(p => p.matches.some(isExternal)).length : 0;
-  return n ? `${n} package(s) have public advisories that AIVirusDB has not reviewed. They do not fail the run; use --fail-on-external <level> to make them count` : null;
+/** Affected packages of which the API could not say whether they are reported as malicious. Without another match these would be `unknown`. */
+function undecidedPackages(scan: ProjectScan): string[] {
+  const unavailable = scan.advisories.status === "checked" && scan.advisories.result.malicious_list_unavailable;
+  return affectedPackages(scan).filter(p => unavailable || p.unconfirmed_reports?.length)
+    .map(p => `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}${p.unconfirmed_reports ? ` (${p.unconfirmed_reports.map(r => r.id).join(" ")})` : ""}`);
+}
+
+/** Shown whenever a malicious-package check of an affected package was left open; null otherwise. */
+export function undecidedNote(scan: ProjectScan): string | null {
+  const names = undecidedPackages(scan);
+  return names.length ? `could not decide whether these affected package(s) are reported as malicious: ${examples(names)}` : null;
+}
+
+/** Says that some external advisories did not count; null when there are none. */
+export function externalNote(scan: ProjectScan, thresholds: Thresholds): string | null {
+  const n = affectedPackages(scan).filter(p => p.matches.some(m => isExternal(m) && !matchFails(m, thresholds))).length;
+  if (!n) return null;
+  return `${n} package(s) have public advisories that AIVirusDB has not reviewed and that do not fail the run. `
+    + (thresholds.external === "none" ? "Use --fail-on-external <level> to make them count" : `The level for them is ${thresholds.external}`);
 }
 
 /** What to add below a match: who stands behind it, and the versions its source names as fixed. */
