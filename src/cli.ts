@@ -31,7 +31,8 @@ Options:
   --lockfiles            Also look up the packages in lockfiles and requirements*.txt
                          (needs an API key; sends many more package names)
   --strict               Exit 1 when the check is incomplete: lookup skipped, failed or
-                         partial, a package result is unknown, or a file was not read
+                         partial, a package result is unknown, or a file or part of
+                         an MCP config was not checked
   --github-scopes <list> Comma-separated GitHub OAuth scopes the agent holds
   --api-url <url>        Override the advisory API endpoint
   --share                Send every flagged file to AIVirusDB for review, without asking
@@ -54,6 +55,9 @@ export interface Io {
   /** Asks a yes/no question; set only when stdin and stdout are a terminal. */
   ask?: Ask;
 }
+
+/** GitHub runners act on their older `##[command]` form anywhere in a line, whatever the output format. */
+const noCommands = (text: string) => text.replaceAll("##[", "## [");
 
 const LEVELS = new Set(["critical", "high", "medium", "low", "none"]);
 
@@ -104,24 +108,26 @@ export async function main(argv: string[], io: Io): Promise<number> {
     if (sharing && format !== "text") scan.samples = await sharing();
     if (format === "json") {
       // JSON.stringify leaves these control characters as they are; a terminal may act on them.
-      io.out(escapeHidden(JSON.stringify(scan, null, 2)));
+      io.out(escapeHidden(JSON.stringify(scan, null, 2)).replaceAll("##[", "##\\u005b"));
       if (strictFailed) for (const line of formatStrict(scan)) io.err(line);
     } else if (format === "github") {
-      // The runner also acts on its older `##[command]` form, anywhere in a line.
-      const out = (line: string) => io.out(line.replaceAll("##[", "## ["));
+      const out = (line: string) => io.out(noCommands(line));
+      // Only annotations may start with `::`; the runner ignores spaces before it.
+      const plain = (text: string) => out(text.replace(/^(\s*)::/gm, "$1: :"));
       // Annotations need paths relative to the repository root; dir is relative to the workspace.
       const prefix = dir === "." ? "" : `${dir.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")}/`;
       for (const line of annotations(scan, prefix)) out(line);
       if (strictFailed) for (const line of strictAnnotations(scan)) out(line);
-      out(formatText(scan));
-      if (strictFailed) for (const line of formatStrict(scan)) out(line);
+      plain(formatText(scan));
+      if (strictFailed) for (const line of formatStrict(scan)) plain(line);
       const summary = io.env.GITHUB_STEP_SUMMARY;
       if (summary) await appendFile(summary, summaryMarkdown(scan, failed, failOn, strict) + "\n");
-      if (scan.samples) for (const line of formatShare(scan.samples)) out(line);
+      if (scan.samples) for (const line of formatShare(scan.samples)) plain(line);
     } else {
-      io.out(formatText(scan));
-      if (strictFailed) for (const line of formatStrict(scan)) io.out(line);
-      if (sharing) for (const line of formatShare(await sharing())) io.out(line);
+      const out = (line: string) => io.out(noCommands(line));
+      out(formatText(scan));
+      if (strictFailed) for (const line of formatStrict(scan)) out(line);
+      if (sharing) for (const line of formatShare(await sharing())) out(line);
     }
     return failed ? 1 : 0;
   } catch (e) {

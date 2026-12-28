@@ -200,6 +200,14 @@ function overridden(uv: UvSettings, withhold: boolean): Collected {
   return out;
 }
 
+const registriesPublic = (settings: Registries[]): NpmDefault => name => {
+  const scope = name.startsWith("@") ? name.split("/")[0]! : "";
+  const urls = settings.map(s => s.scopes.get(scope) ?? s.fallback).filter(u => u !== undefined);
+  // JSR packages are served from npm.jsr.io unless a setting says otherwise.
+  if (scope === "@jsr" && urls.length === 0) return false;
+  return urls.every(isPublicNpm);
+};
+
 /** The settings files of one project. Each is read and parsed once, however many lockfiles it applies to. */
 export class Settings {
   private readonly parsed = new Map<string, Promise<unknown>>();
@@ -252,13 +260,7 @@ export class Settings {
     }
     if (unreadable) throw new LockfileError("registry_settings_unreadable");
     if (posix.basename(lockfile) === "yarn.lock" && settings.some(s => s.unfrozen)) throw movesInstallError();
-    return name => {
-      const scope = name.startsWith("@") ? name.split("/")[0]! : "";
-      const urls = settings.map(s => s.scopes.get(scope) ?? s.fallback).filter(u => u !== undefined);
-      // JSR packages are served from npm.jsr.io unless a setting says otherwise.
-      if (scope === "@jsr" && urls.length === 0) return false;
-      return urls.every(isPublicNpm);
-    };
+    return registriesPublic(settings);
   }
 
   /** The entries that the project needs and a classic yarn.lock lacks: Yarn would install those packages without a word. */
@@ -267,6 +269,15 @@ export class Settings {
     const manifest = await readManifest(folder, "");
     if (isObject(manifest?.installConfig) && manifest.installConfig.pnp) throw movesInstallError();
     return missingEntries(manifest ?? {}, await workspaceManifests(folder, manifest ?? {}), specs, dependencies);
+  }
+
+  /** Whether `npx` started in the project takes this package from the public registry. Undefined when the settings cannot be read. */
+  async npxPublic(): Promise<NpmDefault | undefined> {
+    try {
+      const found: Registries[] = [];
+      for (const folder of await foldersAbove(this.root, "")) found.push(await this.load(folder, ".npmrc", parseNpmrc) ?? { scopes: new Map() });
+      return registriesPublic(found);
+    } catch { return undefined; }
   }
 
   /** Add the `configDependencies` that pnpm installs before the packages of this lockfile. */

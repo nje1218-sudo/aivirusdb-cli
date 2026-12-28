@@ -29,6 +29,10 @@ const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", ".v
 const NO_LOCKFILES = new Set(["node_modules", ".git"]);
 
 const MCP_NAMES = new Set(["mcp.json", ".mcp.json", "claude_desktop_config.json", "mcp_config.json"]);
+/** Settings files that hold MCP servers next to other things: read only when they mention them. */
+const SETTINGS = /(?:^|\/)(?:\.claude\.json|opencode\.jsonc?|\.(?:vscode|zed|gemini)\/settings\.json)$/;
+/** A key that holds servers. JSON can write its letters as escapes, so any key with one counts too. */
+const MENTIONS_MCP = /"(?:mcp|mcp\.servers|mcpServers|mcp_servers|context_servers|amp\.mcpServers|(?:[^"\\]|\\[^u])*\\u(?:[^"\\]|\\.)*)"\s*[:/]/;
 const RULE_NAMES = new Set([
   "SKILL.md", ".cursorrules", ".windsurfrules", ".clinerules", "AGENTS.md", "CLAUDE.md", "GEMINI.md",
   "copilot-instructions.md",
@@ -38,7 +42,7 @@ const RULE_NAMES = new Set([
 export function classify(relPath: string): FileKind | null {
   const parts = relPath.split("/");
   const name = parts[parts.length - 1] ?? "";
-  if (MCP_NAMES.has(name)) return "mcp_config";
+  if (MCP_NAMES.has(name) || SETTINGS.test(relPath)) return "mcp_config";
   if (RULE_NAMES.has(name)) return "skill_file";
   const dir = parts.slice(0, -1).join("/");
   if (/(^|\/)\.cursor\/rules$/.test(dir) && /\.(mdc|md)$/.test(name)) return "skill_file";
@@ -139,7 +143,9 @@ export async function discover(root: string, options: { lockfiles?: boolean } = 
         skipped.push({ path: rel, reason: "file_too_large" });
         continue;
       }
-      files.push({ path: rel, kind, content: await readFile(full, "utf8") });
+      const content = await readFile(full, "utf8");
+      if (SETTINGS.test(rel) && !MENTIONS_MCP.test(content)) continue;
+      files.push({ path: rel, kind, content });
     }
   }
 

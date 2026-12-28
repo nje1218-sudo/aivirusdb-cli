@@ -6,7 +6,7 @@ import { actionLines, actionsHeading, omittedNote, orderedActions, sources, vers
 import { isLockfile } from "./discover.js";
 import { isSettingsFile } from "./lockfiles/registry.js";
 import { lockfileLine, lookupWarning } from "./format.js";
-import { elsewhereNote, nothingChecked, type ProjectScan } from "./scan.js";
+import { elsewhereNote, nothingChecked, serversNote, type ProjectScan } from "./scan.js";
 import { oneLine, visible } from "./text.js";
 import type { Severity } from "./engine/index.js";
 
@@ -79,6 +79,9 @@ function cell(value: string): string {
   return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
+/** Untrusted text as plain Markdown text in a table cell. */
+const plain = (value: string): string => oneLine(value).replace(/[\\`*_[\]<>|~#&!]/g, c => `&#${c.charCodeAt(0)};`).replace(/@/g, "&#64;").replace(/:\/\//g, "&#58;//");
+
 /** Untrusted text as inline code: a backtick would end the code span. */
 function code(value: string): string {
   return `\`${oneLine(value).replace(/`/g, "'")}\``;
@@ -122,15 +125,15 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
       const places = (p.locations ?? []).map(l => code(l.line ? `${l.path}:${l.line}` : l.path)).join(", ");
       const where = `${code(`${p.package.name}@${p.package.version ?? "?"}`)}${places ? ` in ${places}` : ""}`;
       for (const m of p.matches) {
-        const link = m.evidence_url ? `[${cell(m.advisory_ids[0] ?? m.id)}](${m.evidence_url})` : cell(m.advisory_ids[0] ?? m.id);
-        rows.push(`| ${m.severity ?? "high"} | ${link} | ${cell(m.title ?? "Known advisory")} | ${cell(where)} |`);
+        const id = plain(m.advisory_ids[0] ?? m.id), link = m.evidence_url ? `[${id}](${m.evidence_url})` : id;
+        rows.push(`| ${m.severity ?? "high"} | ${link} | ${plain(m.title ?? "Known advisory")} | ${cell(where)} |`);
       }
     }
   }
   const files = scan.reports.filter(r => r.target_kind !== "permission_set").length;
   const warning = lookupWarning(scan), nothing = nothingChecked(scan), elsewhere = elsewhereNote(scan), unread = unreadLockfiles(scan);
   // With --lockfiles, a check mark means that the dependencies were looked up.
-  const partial = !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
+  const partial = scan.mcp_elsewhere.length > 0 || !!scan.lockfiles && (!!nothing || !!elsewhere || unread.length > 0 || scan.lockfiles.includes_not_read > 0 || scan.lookup.not_checked > 0);
   const lines = [
     `## AIVirusDB scan ${failed ? "❌" : warning || partial ? "⚠️" : "✅"}`,
     "",
@@ -145,6 +148,8 @@ export function summaryMarkdown(scan: ProjectScan, failed: boolean, failOn: stri
   if (warning) lines.push(`> **Warning:** ${code(warning)}`, "");
   if (nothing) lines.push(`> **Warning:** ${code(nothing)}`, "");
   if (elsewhere) lines.push(`> **Note:** ${code(elsewhere)}`, "");
+  const servers = serversNote(scan);
+  if (servers) lines.push(`${servers}.`, "");
   for (const { path, why } of unread) lines.push(`> **Warning:** ${code(path)} was not fully checked: ${code(why)}`, "");
   if (rows.length) lines.push("| Severity | Rule | Finding | Where |", "|---|---|---|---|", ...rows, "");
   else lines.push("No known issues found. This means no rule or advisory matched; it is not a guarantee of safety.", "");

@@ -5,6 +5,7 @@ import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type PackageRef, type ScanReport, type Severity } from "./engine/index.js";
 import { plainVersion } from "./lockfiles/common.js";
 import { readLockfiles, type LockfileSummary } from "./lockfiles/index.js";
+import { Settings } from "./lockfiles/registry.js";
 
 export interface ScanOptions {
   root: string;
@@ -35,10 +36,12 @@ export interface ProjectScan {
     /** Part of not_checked: a name or version the API does not accept. */
     not_sendable: number;
   };
+  /** MCP configs that start packages from another registry. Those packages are counted here and not sent. */
+  mcp_elsewhere: { path: string; packages: number }[];
   /** Present only with --lockfiles. */
   lockfiles?: LockfileSummary;
   /** Why the check is incomplete; empty when it is complete. --strict fails on any entry. */
-  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed" | "no_lockfile"; detail: string }[];
+  incomplete: { reason: "advisory_lookup" | "unknown_verdict" | "not_read" | "not_parsed" | "mcp_not_identified" | "no_lockfile"; detail: string }[];
   /** Present only when files were offered for sharing (--share). */
   samples?: ShareResult[];
 }
@@ -47,12 +50,20 @@ export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
   const { files, lockfiles, settings, skipped } = await discover(options.root, { lockfiles: options.lockfiles });
   const reports: ScanReport[] = [];
   const errors: { path: string; error: string }[] = [];
+  const mcpElsewhere: ProjectScan["mcp_elsewhere"] = [];
   const found = new Packages();
+  let npxPublic: ((name: string) => boolean) | undefined;
+  if (files.some(f => f.kind === "mcp_config")) {
+    npxPublic = await new Settings(options.root).npxPublic();
+    if (!npxPublic) errors.push({ path: ".npmrc", error: "registry_settings_unreadable" });
+  }
   for (const file of files) {
     try {
       const report = file.kind === "mcp_config" ? await scanMcpConfig(file.path, file.content) : await scanSkillFile(file.path, file.content);
       reports.push(report);
-      for (const p of report.packages) found.add(p, 0, { path: file.path });
+      let elsewhere = 0;
+      for (const { other_registry, ...p } of report.packages) if (other_registry || (p.ecosystem === "npm" && !npxPublic?.(p.name))) elsewhere++; else found.add(p, 0, { path: file.path });
+      if (elsewhere) mcpElsewhere.push({ path: file.path, packages: elsewhere });
       options.onFile?.(file, report);
     } catch (e) {
       errors.push({ path: file.path, error: e instanceof Error ? e.message : "scan_failed" });
@@ -99,7 +110,7 @@ export async function scanProject(options: ScanOptions): Promise<ProjectScan> {
   };
   const scan: ProjectScan = {
     schema_version: "aivdb-cli-scan-v1", rules_version: RULES_VERSION, root: options.root, reports, errors, skipped, advisories,
-    lookup, ...(lockSummary ? { lockfiles: lockSummary } : {}), incomplete: [],
+    lookup, mcp_elsewhere: mcpElsewhere, ...(lockSummary ? { lockfiles: lockSummary } : {}), incomplete: [],
   };
   scan.incomplete = incompleteReasons(scan);
   return scan;
@@ -157,8 +168,17 @@ export function nothingChecked(scan: ProjectScan): string | null {
 
 /** Shown when some packages come from somewhere the scan does not look; null otherwise. */
 export function elsewhereNote(scan: ProjectScan): string | null {
-  const files = (scan.lockfiles?.files ?? []).filter(f => f.elsewhere > 0 && f.packages > 0);
+  const files = [...scan.mcp_elsewhere.map(f => ({ path: f.path, elsewhere: f.packages })),
+    ...(scan.lockfiles?.files ?? []).filter(f => f.elsewhere > 0 && f.packages > 0)];
   return files.length ? `not checked, because they come from another registry, git or a URL: ${examples(files.map(f => `${f.elsewhere} package(s) in ${f.path}`))}` : null;
+}
+
+/** MCP servers that no package lookup says anything about, beyond the ones reported as MCP009; null when there are none. */
+export function serversNote(scan: ProjectScan): string | null {
+  const count = (reason: string) => scan.reports.reduce((n, r) => n + (r.not_compared ?? []).filter(x => x.reason === reason).length, 0);
+  const local = count("LOCAL_COMMAND"), remote = count("REMOTE_SERVER");
+  const parts = [local && `${local} that run a program on this machine`, remote && `${remote} reached by URL`].filter(Boolean);
+  return parts.length ? `MCP servers not compared with known advisories: ${parts.join(", ")}` : null;
 }
 
 const examples = (items: string[]) => items.slice(0, 5).join(", ") + (items.length > 5 ? `, and ${items.length - 5} more` : "");
@@ -182,6 +202,10 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
   if (includes) {
     out.push({ reason: "not_read", detail: includesNotRead(includes) });
   }
+  const unread = scan.reports.flatMap(r => r.not_compared ?? []).filter(x => x.reason === "PACKAGE_UNIDENTIFIED" || x.reason === "NO_SERVERS_FOUND");
+  if (unread.length) {
+    out.push({ reason: "mcp_not_identified", detail: `${unread.length} part(s) of MCP configs could not be checked: ${examples(unread.map(x => x.location))}` });
+  }
   if (scan.lockfiles?.files.length === 0) out.push({ reason: "no_lockfile", detail: NO_LOCKFILE });
   if (scan.errors.length) {
     out.push({ reason: "not_parsed", detail: `${scan.errors.length} file(s) not fully parsed: ${examples(scan.errors.map(e => `${e.path} (${e.error})`))}` });
@@ -197,6 +221,6 @@ export function exceedsThreshold(scan: ProjectScan, failOn: Severity | "none"): 
   const limit = RANK[failOn];
   const findings = scan.reports.some(r => r.findings.some(f => RANK[f.severity] >= limit));
   const affected = scan.advisories.status === "checked" && scan.advisories.result.packages.some(p => p.verdict === "affected"
-    && p.matches.some(m => (m.severity && m.severity in RANK ? RANK[m.severity as Severity] : RANK.high) >= limit));
+    && p.matches.some(m => (m.severity && Object.hasOwn(RANK, m.severity) ? RANK[m.severity as Severity] : RANK.high) >= limit));
   return findings || affected;
 }

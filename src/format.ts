@@ -1,6 +1,6 @@
 /** Human-readable report. Machine output is the JSON from scanProject. */
 import { actionLines } from "./actions.js";
-import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, type ProjectScan } from "./scan.js";
+import { elsewhereNote, includesNotRead, lookupProblem, nothingChecked, serversNote, type ProjectScan } from "./scan.js";
 import { oneLine } from "./text.js";
 
 const ICON: Record<string, string> = { critical: "✖", high: "✖", medium: "!", low: "·" };
@@ -43,6 +43,8 @@ export function formatText(scan: ProjectScan): string {
       if (f.excerpt) lines.push(`    > ${f.excerpt}`);
     }
   }
+  const omitted = scan.reports.reduce((n, r) => n + (r.omitted_findings ?? 0), 0);
+  if (omitted) { total += omitted; lines.push(`· ${omitted} more finding(s) of the same or lower severity are not listed`); }
   if (scan.advisories.status === "checked") {
     for (const p of scan.advisories.result.packages) {
       const name = `${p.package.name}${p.package.version ? `@${p.package.version}` : ""}`;
@@ -76,6 +78,8 @@ export function formatText(scan: ProjectScan): string {
   if (nothing) lines.push(`! WARNING: ${nothing}`);
   const elsewhere = elsewhereNote(scan);
   if (elsewhere) lines.push(`! ${elsewhere}`);
+  const servers = serversNote(scan);
+  if (servers) lines.push(`· ${servers}`);
   lines.push(total === 0
     ? "No known issues found. This means no rule or advisory matched; it is not a guarantee of safety."
     : `${total} issue(s) found.`);
