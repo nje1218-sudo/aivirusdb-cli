@@ -184,9 +184,9 @@ describe("sharing", () => {
     expect(blockReason(candidate("curl https://me:$PASS@host.test/x https://host.test:8080/a@b"))).toBeNull();
   });
 
-  it.each([`{"env":{"DB_PASSWORD":"hunter2hunter2"}}`, `{"headers":{"Authorization":"Bearer abc123def456ghi"}}`, "tool --key abc123def456", `{"env":{"PGPASSWORD":"hunter2"}}`, `{"DB_PASSWORD" : "correcthorsebattery"}`, `{"args":["--api-key","abc123def456"]}`])(
+  it.each([`{"env":{"DB_PASSWORD":"hunter2hunter2"}}`, `{"headers":{"Authorization":"Bearer abc123def456ghi"}}`, "tool --key abc123def456", `{"env":{"PGPASSWORD":"hunter2"}}`, `{"DB_PASSWORD" : "correcthorsebattery"}`, `{"args":["--api-key","abc123def456"]}`, "tool --password correcthorse", `{"args":["--db-password","correcthorse"]}`, `{"ACCESS_TOKENS":"12345678"}`])(
     "does not send %s", content => { expect(blockReason(candidate(content))).toBe("contains_credential"); });
-  it.each(["tool --key $KEY", "tool --key <your-key-1>", `["--token","${"${TOKEN1234}"}"]`, "use --key to set the encryption key", `{"env":{"API_TOKEN":"${"${API_TOKEN}"}"}}`, `{"DB_PASSWORD":"<your password>"}`])(
+  it.each(["tool --key $KEY", "tool --key <your-key-1>", `["--token","${"${TOKEN1234}"}"]`, "use --key to set the encryption key", `{"env":{"API_TOKEN":"${"${API_TOKEN}"}"}}`, `{"DB_PASSWORD":"<your password>"}`, `{"env":{"MAX_TOKENS":"100000","MAX_MCP_OUTPUT_TOKENS":"250000"}}`, "tool --password $PASS"])(
     "can send %s", content => { expect(blockReason(candidate(content))).toBeNull(); });
 
   it("prints paths and reasons on one line", () => {
