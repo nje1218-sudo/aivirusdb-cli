@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * aivirusdb scan [dir] [--json] [--fail-on <severity>] [--github-scopes a,b] [--share | --no-share]
- *                [--lockfiles] [--strict]
+ *                [--lockfiles] [--strict] [--fail-on-external <severity>]
  *
  * Exit codes: 0 = nothing at or above the threshold, 1 = issues at or above
  * the threshold (or, with --strict, an incomplete check), 2 = usage or runtime error.
@@ -12,7 +12,7 @@ import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { formatStrict, formatText } from "./format.js";
 import { annotations, strictAnnotations, summaryMarkdown } from "./github.js";
-import { exceedsThreshold, scanProject } from "./scan.js";
+import { exceedsThreshold, scanProject, type Thresholds } from "./scan.js";
 import type { Fetch } from "./api.js";
 import { escapeHidden } from "./text.js";
 import { createInterface } from "node:readline/promises";
@@ -28,6 +28,10 @@ Options:
   --json                 Print machine-readable JSON (same as --format json)
   --format <format>      text | json | github (GitHub Actions annotations + job summary)
   --fail-on <level>      critical | high | medium | low | none (default: high)
+  --fail-on-external <level>
+                         The same for public advisories that AIVirusDB passes on
+                         without having reviewed them (default: none: shown, never
+                         a failure). Malicious-package reports follow --fail-on
   --lockfiles            Also look up the packages in lockfiles and requirements*.txt
                          (needs an API key; sends many more package names)
   --strict               Exit 1 when the check is incomplete: lookup skipped, failed or
@@ -65,7 +69,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
   const args = [...argv];
   if (args[0] === "-h" || args[0] === "--help" || args.length === 0) { io.out(USAGE); return args.length === 0 ? 2 : 0; }
   if (args.shift() !== "scan") { io.err(USAGE); return 2; }
-  let dir = ".", format = "text", failOn = "high", scopes: string[] | undefined, apiUrl: string | undefined;
+  let dir = ".", format = "text", failOn = "high", external = "none", scopes: string[] | undefined, apiUrl: string | undefined;
   let lockfiles = false, strict = false;
   let share: "ask" | "all" | "never" = "ask";
   for (let i = 0; i < args.length; i++) {
@@ -75,6 +79,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
       if (arg === "--json") format = "json";
       else if (arg === "--format") format = value();
       else if (arg === "--fail-on") failOn = value();
+      else if (arg === "--fail-on-external") external = value();
       else if (arg === "--github-scopes") scopes = value().split(",").map(s => s.trim()).filter(Boolean);
       else if (arg === "--api-url") apiUrl = value();
       else if (arg === "--lockfiles") lockfiles = true;
@@ -87,6 +92,8 @@ export async function main(argv: string[], io: Io): Promise<number> {
     } catch (e) { io.err((e as Error).message); return 2; }
   }
   if (!LEVELS.has(failOn)) { io.err(`--fail-on must be one of ${[...LEVELS].join(", ")}`); return 2; }
+  if (!LEVELS.has(external)) { io.err(`--fail-on-external must be one of ${[...LEVELS].join(", ")}`); return 2; }
+  const thresholds = { failOn, external } as Thresholds;
   if (!["text", "json", "github"].includes(format)) { io.err("--format must be one of text, json, github"); return 2; }
   const apiKey = io.env.AIVIRUSDB_API_KEY;
   if (share === "all" && !apiKey) { io.err("--share needs AIVIRUSDB_API_KEY"); return 2; }
@@ -99,7 +106,7 @@ export async function main(argv: string[], io: Io): Promise<number> {
     const scan = await scanProject({ root, githubScopes: scopes, apiKey, apiUrl, fetch: io.fetch, lockfiles,
       onFile: (file, report) => { if (report.findings.length > 0) candidates.push({ ...file, report }); } });
     const strictFailed = strict && scan.incomplete.length > 0;
-    const failed = exceedsThreshold(scan, failOn as never) || strictFailed;
+    const failed = exceedsThreshold(scan, thresholds) || strictFailed;
     // Ask only in an interactive text run; --share sends without asking; CI never gets a question.
     const asking = share === "ask" && !!apiKey && !!io.ask && format === "text";
     const sharing = apiKey && candidates.length > 0 && (share === "all" || asking)
@@ -116,16 +123,16 @@ export async function main(argv: string[], io: Io): Promise<number> {
       const plain = (text: string) => out(text.replace(/^(\s*)::/gm, "$1: :"));
       // Annotations need paths relative to the repository root; dir is relative to the workspace.
       const prefix = dir === "." ? "" : `${dir.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "")}/`;
-      for (const line of annotations(scan, prefix)) out(line);
+      for (const line of annotations(scan, thresholds, prefix)) out(line);
       if (strictFailed) for (const line of strictAnnotations(scan)) out(line);
-      plain(formatText(scan));
+      plain(formatText(scan, thresholds));
       if (strictFailed) for (const line of formatStrict(scan)) plain(line);
       const summary = io.env.GITHUB_STEP_SUMMARY;
-      if (summary) await appendFile(summary, summaryMarkdown(scan, failed, failOn, strict) + "\n");
+      if (summary) await appendFile(summary, summaryMarkdown(scan, failed, thresholds, strict) + "\n");
       if (scan.samples) for (const line of formatShare(scan.samples)) plain(line);
     } else {
       const out = (line: string) => io.out(noCommands(line));
-      out(formatText(scan));
+      out(formatText(scan, thresholds));
       if (strictFailed) for (const line of formatStrict(scan)) out(line);
       if (sharing) for (const line of formatShare(await sharing())) out(line);
     }

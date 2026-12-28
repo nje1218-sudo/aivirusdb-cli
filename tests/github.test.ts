@@ -6,6 +6,8 @@ import { main } from "../src/cli.js";
 import { annotations, summaryMarkdown } from "../src/github.js";
 import { scanProject } from "../src/scan.js";
 
+const LEVELS = { failOn: "high", external: "none" } as const;
+
 let root: string;
 beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "aivdb-gh-")); });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
@@ -18,7 +20,7 @@ describe("GitHub Actions output", () => {
     await mkdir(join(root, "skills", "x"), { recursive: true });
     await writeFile(join(root, "skills", "x", "SKILL.md"), RISKY);
     const scan = await scanProject({ root, githubScopes: ["repo", "workflow"] });
-    const lines = annotations(scan, "sub/");
+    const lines = annotations(scan, LEVELS, "sub/");
     expect(lines[0]).toMatch(/^::error file=sub\/skills\/x\/SKILL\.md,line=3,title=SKL005 /);
     expect(lines[0]).not.toContain("\n");
     expect(lines[0]).toContain("%0A> ");
@@ -35,7 +37,7 @@ describe("GitHub Actions output", () => {
         location: "a,b:c.md", line: 1, owasp_asi: [], references: [],
       }] }],
     } as never;
-    const [line] = annotations(scan);
+    const [line] = annotations(scan, LEVELS);
     expect(line).toContain("file=a%2Cb%3Ac.md");
     expect(line!.split("\n")).toHaveLength(1);
     expect(line).toContain("%0A::error::injected");
@@ -59,7 +61,7 @@ describe("GitHub Actions output", () => {
 
   it("states that a clean summary is not a safety guarantee", async () => {
     const scan = await scanProject({ root });
-    expect(summaryMarkdown(scan, false, "high")).toContain("not a guarantee of safety");
+    expect(summaryMarkdown(scan, false, LEVELS)).toContain("not a guarantee of safety");
     expect(await main(["scan", root, "--format", "xml"], { out: () => {}, err: () => {}, env: {} })).toBe(2);
   });
 });

@@ -15,12 +15,24 @@ export const KEY_PATTERN = /^aivdb_[A-Za-z0-9_-]{43}$/;
 export const BATCH_SIZE = 100;
 export const MAX_REQUESTS = 10;
 
+export interface Match {
+  id: string; title?: string; advisory_ids: string[]; severity?: string; evidence_url: string | null;
+  /** Versions the source names as fixed. */
+  fixed_versions?: string[];
+  /** Where a match that is not an AIVirusDB record comes from, for example `osv.dev`. */
+  source?: string;
+  /** Set to false when AIVirusDB passes a public advisory on without having reviewed it. */
+  reviewed?: false;
+}
+
 export interface PackageResult extends Handling {
   package: { ecosystem: string; name: string; version?: string; source?: string };
   verdict: "affected" | "not_known_affected" | "unknown";
   reason?: string;
   risk_score: number;
-  matches: { id: string; title?: string; advisory_ids: string[]; severity?: string; evidence_url: string | null }[];
+  matches: Match[];
+  /** Further advisories for this version that the API counted but did not list. */
+  omitted_matches?: number;
   /** Added by the CLI: the scanned files that name this package. */
   locations?: { path: string; line?: number }[];
 }
@@ -144,23 +156,32 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const str = (v: unknown, max: number): string | undefined => typeof v === "string" && v !== "" ? v.slice(0, max) : undefined;
 const SEVERITIES = new Set(["low", "medium", "high", "critical"]);
 
+function fixedVersions(raw: unknown): { fixed_versions?: string[] } {
+  const versions = (Array.isArray(raw) ? raw : []).filter((v): v is string => typeof v === "string" && v.trim() !== "" && v.length <= 200).slice(0, 20);
+  return versions.length ? { fixed_versions: versions } : {};
+}
+
 /** One answer with only the fields this version knows. Undefined when it cannot be read: its package then counts as not checked. */
 function readResult(raw: unknown): PackageResult | undefined {
   if (!isObject(raw) || !isObject(raw.package) || typeof raw.package.name !== "string" || !VERDICTS.has(raw.verdict as string)) return undefined;
   if (!Array.isArray(raw.matches) && raw.verdict !== "affected") return undefined;
   const { ecosystem, name, version, source } = raw.package;
-  const matches = (Array.isArray(raw.matches) ? raw.matches : []).filter(isObject).map(m => ({
+  const matches = (Array.isArray(raw.matches) ? raw.matches : []).filter(isObject).map((m): Match => ({
     id: str(m.id, 200) ?? "no-id", ...(str(m.title, 500) ? { title: str(m.title, 500) } : {}),
     advisory_ids: (Array.isArray(m.advisory_ids) ? m.advisory_ids : []).map(id => str(id, 200)).filter(id => id !== undefined).slice(0, 50),
     // Without a known severity a match counts as high.
     ...(SEVERITIES.has(m.severity as string) ? { severity: m.severity as string } : {}),
     evidence_url: safeUrl(m.evidence_url) ? m.evidence_url : null,
+    ...(fixedVersions(m.fixed_versions)),
+    ...(str(m.source, 100) ? { source: str(m.source, 100) } : {}),
+    ...(m.reviewed === false ? { reviewed: false } : {}),
   }));
   // Still a finding, so it must show up and count.
   if (raw.verdict === "affected" && matches.length === 0) matches.push({ id: "no-details", title: "Reported as affected, without details", advisory_ids: [], evidence_url: null });
   return {
     package: { ecosystem: str(ecosystem, 40) ?? "", name, ...(typeof version === "string" ? { version } : {}), ...(typeof source === "string" ? { source } : {}) },
     verdict: raw.verdict as PackageResult["verdict"], ...(str(raw.reason, 200) ? { reason: str(raw.reason, 200) } : {}),
-    risk_score: Number.isFinite(raw.risk_score) ? raw.risk_score as number : 0, matches, ...readHandling(raw),
+    risk_score: Number.isFinite(raw.risk_score) ? raw.risk_score as number : 0, matches,
+    ...(Number.isSafeInteger(raw.omitted_matches) && raw.omitted_matches as number > 0 ? { omitted_matches: raw.omitted_matches as number } : {}), ...readHandling(raw),
   };
 }

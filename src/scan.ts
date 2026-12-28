@@ -1,5 +1,6 @@
 /** Run every local check for a project and combine the results. */
 import { BATCH_SIZE, lookupPackages, MAX_REQUESTS, packageKey, type Fetch, type LookupResult } from "./api.js";
+import type { Match } from "./api.js";
 import type { ShareResult } from "./share.js";
 import { discover, type FoundFile } from "./discover.js";
 import { scanMcpConfig, scanPermissions, scanSkillFile, RULES_VERSION, type PackageRef, type ScanReport, type Severity } from "./engine/index.js";
@@ -215,12 +216,42 @@ function incompleteReasons(scan: ProjectScan): ProjectScan["incomplete"] {
 
 const RANK: Record<Severity, number> = { low: 1, medium: 2, high: 3, critical: 4 };
 
-/** True when any finding (or affected package) is at or above the threshold. */
-export function exceedsThreshold(scan: ProjectScan, failOn: Severity | "none"): boolean {
-  if (failOn === "none") return false;
-  const limit = RANK[failOn];
-  const findings = scan.reports.some(r => r.findings.some(f => RANK[f.severity] >= limit));
-  const affected = scan.advisories.status === "checked" && scan.advisories.result.packages.some(p => p.verdict === "affected"
-    && p.matches.some(m => (m.severity && Object.hasOwn(RANK, m.severity) ? RANK[m.severity as Severity] : RANK.high) >= limit));
-  return findings || affected;
+export type Level = Severity | "none";
+/**
+ * `failOn` is for the scan's own findings, AIVirusDB records and malicious-package reports. `external` is for public
+ * advisories that AIVirusDB passes on without having reviewed them; they only count when the user asks for it.
+ */
+export interface Thresholds { failOn: Level; external: Level }
+
+/** A public advisory that AIVirusDB has not reviewed. The API marks these. */
+export const isExternal = (m: Match): boolean => m.reviewed === false;
+
+/** True when this match alone fails the run. Without a known severity it counts as high. */
+export function matchFails(m: Match, { failOn, external }: Thresholds): boolean {
+  const level = isExternal(m) ? external : failOn;
+  return level !== "none" && (m.severity && Object.hasOwn(RANK, m.severity) ? RANK[m.severity as Severity] : RANK.high) >= RANK[level];
 }
+
+/** True when any finding (or affected package) is at or above its threshold. */
+export function exceedsThreshold(scan: ProjectScan, thresholds: Thresholds): boolean {
+  const { failOn } = thresholds;
+  return (failOn !== "none" && scan.reports.some(r => r.findings.some(f => RANK[f.severity] >= RANK[failOn])))
+    || affectedPackages(scan).some(p => p.matches.some(m => matchFails(m, thresholds)));
+}
+
+const affectedPackages = (scan: ProjectScan) =>
+  scan.advisories.status === "checked" ? scan.advisories.result.packages.filter(p => p.verdict === "affected") : [];
+
+/** Says that external advisories were found but did not count; null when there are none, or when the user set a level for them. */
+export function externalNote(scan: ProjectScan, { external }: Thresholds): string | null {
+  const n = external === "none" ? affectedPackages(scan).filter(p => p.matches.some(isExternal)).length : 0;
+  return n ? `${n} package(s) have public advisories that AIVirusDB has not reviewed. They do not fail the run; use --fail-on-external <level> to make them count` : null;
+}
+
+/** What to add below a match: who stands behind it, and the versions its source names as fixed. */
+export const matchNotes = (m: Match): string[] => [
+  ...(isExternal(m) ? [`External advisory${m.source ? ` from ${m.source}` : ""}, ${m.severity ?? "unknown"} severity, not reviewed by AIVirusDB`] : []),
+  ...(m.fixed_versions?.length ? [`Named as fixed: ${m.fixed_versions.join("; ")}`] : []),
+];
+export const omittedMatches = (p: { omitted_matches?: number }): string | null =>
+  (p.omitted_matches ? `${p.omitted_matches} more advisories for this version are not listed.` : null);
