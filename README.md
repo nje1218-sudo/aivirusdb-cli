@@ -196,7 +196,7 @@ neither is a statement that a version is safe.
 ### What is sent
 
 Packages that an MCP config takes from another registry, or npm packages when an `.npmrc` in the project
-root or above it names another registry, are counted and not sent. MCP servers that run a local
+root, or above it in the same git checkout, names another registry, are counted and not sent. MCP servers that run a local
 program or are reached by URL have no package to look up; the output says how many there are.
 
 **Only package names, ecosystems and versions are sent** for the lookup. File contents, findings
@@ -217,7 +217,8 @@ and detection rules written from confirmed malicious files are added to AIVirusD
   script only if you mean it); `--no-share` turns the question off. CI formats (`--json`,
   `--format github`) and non-terminal runs never ask. The GitHub Action never shares.
 - **The whole file is uploaded**, with its file name (not its path). Files that look like they
-  contain a credential are never sent: remove the credential and try again.
+  contain a credential are never sent: remove the credential and try again. The check knows common forms
+  only, so look through the file before you share it.
 - AIVirusDB keeps a shared file for up to 12 months (longer only if it is confirmed malicious),
   never publishes it, never names you, and emails you once with the result (contact
   security@aivirusdb.com if you think a result is wrong). Sharing does not use
