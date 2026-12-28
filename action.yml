@@ -17,6 +17,18 @@ inputs:
     description: Fail when a finding is at or above this level (critical, high, medium, low, none).
     required: false
     default: high
+  lockfiles:
+    description: >-
+      Set to true to also look up the packages in lockfiles and requirements*.txt
+      (needs api-key). Uses one API call per 100 packages, at most 10 per run.
+    required: false
+    default: "false"
+  strict:
+    description: >-
+      Set to true to fail when the check is incomplete: the advisory lookup was
+      skipped, failed or partial, a package result is unknown, or a file was not read.
+    required: false
+    default: "false"
   github-scopes:
     description: Comma-separated GitHub OAuth scopes held by the agent's token, to check for risky combinations.
     required: false
@@ -24,13 +36,14 @@ inputs:
   api-key:
     description: >-
       Optional AIVirusDB API key (pass it from a secret). Enables the known-advisory
-      lookup for MCP packages. Only package names and versions are sent.
+      lookup for MCP packages, and for lockfiles when that input is true. Only
+      package names, ecosystems and versions are sent.
     required: false
     default: ""
 
 outputs:
   exit-code:
-    description: 0 when nothing reached fail-on, 1 when something did.
+    description: 0 when nothing reached fail-on, 1 when something did or strict found the check incomplete, 2 on a usage or runtime error.
     value: ${{ steps.scan.outputs.exit-code }}
 
 runs:
@@ -41,7 +54,7 @@ runs:
       working-directory: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        npm ci --no-audit --no-fund --loglevel=error
+        npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
         npm run build --silent
 
     - name: Scan
@@ -52,12 +65,22 @@ runs:
         AIVIRUSDB_API_KEY: ${{ inputs.api-key }}
         INPUT_PATH: ${{ inputs.path }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_LOCKFILES: ${{ inputs.lockfiles }}
+        INPUT_STRICT: ${{ inputs.strict }}
         INPUT_GITHUB_SCOPES: ${{ inputs.github-scopes }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -uo pipefail
+        case "$INPUT_PATH" in -*) INPUT_PATH="./$INPUT_PATH" ;; esac # not an option
         args=(scan "$INPUT_PATH" --format github --fail-on "$INPUT_FAIL_ON")
         if [ -n "$INPUT_GITHUB_SCOPES" ]; then args+=(--github-scopes "$INPUT_GITHUB_SCOPES"); fi
+        for flag in "lockfiles:$INPUT_LOCKFILES" "strict:$INPUT_STRICT"; do
+          case "${flag#*:}" in
+            true) args+=("--${flag%%:*}") ;;
+            false|"") ;;
+            *) echo "::error::Input ${flag%%:*} must be true or false"; echo "exit-code=2" >> "$GITHUB_OUTPUT"; exit 2 ;;
+          esac
+        done
         node "$ACTION_PATH/dist/cli.js" "${args[@]}"
         code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
